@@ -1,0 +1,60 @@
+# DSH Persona Companion (`dsh-persona-companion`)
+
+为 **DeepSeek Harness (`>= 0.3.0-rc.3`)** 打造的拟人陪伴插件——零 C/N-API 原生依赖、纯 ESM + 官方 Cordis/Slot API 实现，深度适配 DSH 插件生态，随官方版本平滑升级。
+
+## 核心特性
+
+- **彻底隔离的「陪伴模式」预设（`companion`）**
+  - 通过 `@deepseek-ai/dsh-agent-preset` 注册独立预设，使用 `complete: true` 独占系统提示词，与普通 `standard` / `ops-ptc` 编程会话完全隔离、互不污染。
+  - **直接沿用 DSH 原生权限与沙盒机制**（无需重复造轮子）。
+- **开箱即用首发人设卡：林汐（汐汐）**
+  - 嘴硬心细的**小傲娇 + 微病娇**原创人设，纯 Markdown 存放于工作区 `.companion/personas/linxi/persona.md`，随时可在右侧面板热编辑。
+- **三层拟人记忆架构（纯明文、全透明）**
+  - **L1 核心记忆（`memory/core.md`）**：长期高权重事实，常驻系统提示词并自动限流。
+  - **L2 情景日记（`memory/episodes.jsonl`）**：支持情绪权重（`salience 1–5`）、**回想强化**（`recallCount`）、**自然淡忘**（`刻骨铭心 → 鲜明 → 淡化 → 沉底`）与自动晋升。
+  - **L3 原文归档（`archive/page-NNN_YYYY-MM-DD.md`）**：每次翻页压缩前全量备份对话原话，绝不丢字、拒绝胡编记忆。
+  - **多角色严格隔离 + 可选公共档案（`shared/about_user.md`）**。
+- **双轨情绪与关系演化**
+  - 快变量（`state.json`）：对话中角色静默更新心情/强度/起因/正在做的事/小状态，并结合时间流逝自然平复。
+  - 慢变量（`relationship.md`）：记录关系阶段、亲近/信任感与里程碑短句。
+- **官方右侧「会话面板」角色卡片**
+  - 挂载于 `conversation.session.panel.section`：**普通会话自动隐藏零打扰**，陪伴会话自动展现人设卡、实时情绪、关系轨迹、透明记忆本（搜索/编辑/钉选/删除）与归档浏览器。
+- **归档翻页压缩（`/page` 与右侧栏一键按钮）**
+  - 先增量备份本页原话至 L3 `archive/` → 结算 L1/L2 记忆 → 委托 DSH 原生 `@deepseek-ai/dsh-compaction-basic` 压缩模型上下文并逐字保留近期对话。
+
+## 安装方式
+
+在 DeepSeek Harness 中打开左侧 **插件 → 添加插件（本地目录）**，选择本仓库目录即可安装并热生效。
+
+## 日常使用
+
+1. 点击 **新会话**，在模式下拉栏选择 **「陪伴模式」**，并选择一个工作区（作为她的小本本目录）。
+2. 打开聊天界面右上角的 **会话面板** 图标，即可看到右侧 **「角色与记忆」** 面板。
+3. 常用斜杠指令：
+   - `/persona`：查看或切换当前工作区的角色卡（输入新 ID 自动创建新角色）
+   - `/page`：执行「原文归档 + 记忆结算 + 上下文压缩」
+
+## 工作区目录结构
+
+```text
+<你的工作区>/.companion/
+├── config.json
+├── shared/
+│   └── about_user.md
+└── personas/
+    └── linxi/
+        ├── persona.md
+        ├── state.json
+        ├── relationship.md
+        ├── memory/
+        │   ├── core.md
+        │   └── episodes.jsonl
+        └── archive/
+            └── page-001_2026-12-16.md
+```
+
+## 运行单元测试
+
+```bash
+npm test
+```

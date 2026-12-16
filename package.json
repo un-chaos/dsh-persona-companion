@@ -1,0 +1,53 @@
+{
+  "name": "dsh-persona-companion",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 拟人陪伴插件：独立陪伴模式预设、隔离系统提示词、三层拟人记忆（核心/情景/原文归档）、双轨情绪与关系演化、右侧角色面板与归档翻页压缩。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "persona",
+    "companion",
+    "memory",
+    "roleplay"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "icon": "./icon.svg",
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": "^0.3.0-rc.3"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./preset": "./src/preset-runtime.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "src/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel"
+      ]
+    }
+  }
+}
