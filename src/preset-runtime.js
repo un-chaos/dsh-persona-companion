@@ -256,10 +256,11 @@ export function apply(ctx) {
     },
   })
 
-  // 4. Automatically archive before any automatic/native compaction if session emits compaction/start
+  // 4. Keep session binding refreshed on every step (waterfall event: MUST return next()!)
   if (typeof ctx.on === 'function') {
-    ctx.on('agent/pre-step', (payload) => {
+    ctx.on('agent/pre-step', (payload, next) => {
       if (payload?.session) resolveActive(payload.session)
+      return typeof next === 'function' ? next() : { kind: 'continue' }
     })
   }
 

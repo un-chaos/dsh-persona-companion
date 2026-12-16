@@ -32,6 +32,26 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    function renderSimpleLines(mdText) {
+      return String(mdText || '')
+        .split(/\r?\n/)
+        .filter((l) => l.trim() && !l.trim().startsWith('# ') && !l.trim().startsWith('> '))
+        .map((line, idx) => {
+          const clean = line.replace(/^##\s+/, '【').replace(/^[-*]\s+/, '• ')
+          const finalLine = line.startsWith('## ') ? `${clean}】` : clean
+          const parts = finalLine.split(/(\*\*[^*]+\*\*)/g)
+          return h(
+            'div',
+            { key: idx, style: { marginTop: line.startsWith('## ') ? '6px' : '2px', fontWeight: line.startsWith('## ') ? 600 : 400 } },
+            parts.map((part, i) =>
+              part.startsWith('**') && part.endsWith('**')
+                ? h('strong', { key: i }, part.slice(2, -2))
+                : part,
+            ),
+          )
+        })
+    }
+
     const CLARITY_LABEL = {
       pinned: { text: '刻骨铭心', bg: 'rgba(217, 79, 122, 0.16)', fg: '#d94f7a' },
       vivid: { text: '鲜明', bg: 'rgba(64, 158, 255, 0.14)', fg: '#3b82f6' },
@@ -483,7 +503,7 @@ window.__ModuleLoader__.load({
                         '保存关系轨迹',
                       ),
                     )
-                  : h('pre', { style: { margin: '6px 0 0', whiteSpace: 'pre-wrap', fontFamily: 'inherit', fontSize: '11.5px' } }, relationship),
+                  : h('div', { style: { marginTop: '6px', fontSize: '11.5px' } }, renderSimpleLines(relationship)),
               ),
             )
           : null,
