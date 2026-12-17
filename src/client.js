@@ -488,7 +488,7 @@ window.__ModuleLoader__.load({
                 style: { ...styles.btn(Boolean(petBinding && petBinding.visible)), flex: 1, fontSize: '10.5px', padding: '4px 6px' },
                 onClick: handleTogglePetWidget,
               },
-              petBinding && petBinding.visible ? '🐾 收回悬浮桌宠' : '🐾 放出来当桌宠（直连本会话）',
+              petBinding && petBinding.visible ? '🐾 收回桌宠' : '🐾 放出来当桌宠',
             ),
             h(
               'button',
@@ -497,7 +497,7 @@ window.__ModuleLoader__.load({
                 disabled: busy,
                 style: { ...styles.btn(false), fontSize: '10.5px', padding: '4px 7px' },
                 onClick: () => fileInputRef.current && fileInputRef.current.click(),
-                title: '上传自定义桌宠立绘 / 头像（支持 PNG / GIF / WebP / JPG）',
+                title: '上传自定义透明立绘 / 动图（PNG / GIF / WebP）',
               },
               '🖼️ 立绘',
             ),
@@ -509,6 +509,47 @@ window.__ModuleLoader__.load({
               onChange: handleUploadAvatar,
             }),
           ),
+          petBinding && petBinding.visible
+            ? h(
+                'div',
+                { style: { display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center', fontSize: '10.5px' } },
+                h('span', { style: styles.muted }, '体型'),
+                h('input', {
+                  type: 'range',
+                  min: 100,
+                  max: 240,
+                  step: 8,
+                  defaultValue: petBinding.size || 168,
+                  style: { flex: 1, cursor: 'pointer' },
+                  onMouseUp: async (e) => {
+                    const size = Number(e.target.value)
+                    const res = await apiFetch(`/pets/${encodeURIComponent(petBinding.id)}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ size }),
+                    })
+                    if (res.pet) setPetBinding(res.pet)
+                  },
+                }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...styles.btn(false), padding: '1px 6px', fontSize: '10px' },
+                    onClick: async () => {
+                      const nextMode = petBinding.skinMode === 'image' ? 'webm' : 'image'
+                      const res = await apiFetch(`/pets/${encodeURIComponent(petBinding.id)}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ skinMode: nextMode }),
+                      })
+                      if (res.pet) setPetBinding(res.pet)
+                      setNotice(nextMode === 'webm' ? '已切换为动态透明桌宠' : '已切换为自定义立绘')
+                    },
+                    title: '在透明动态桌宠和自定义立绘之间切换',
+                  },
+                  petBinding.skinMode === 'image' ? '切动态' : '切立绘',
+                ),
+              )
+            : null,
           showNewPersona
             ? h(
                 'div',
@@ -1085,18 +1126,50 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const SLOT_WEBM_POOLS = {
+      'deep-night': ['睡觉-循环.webm', '原地小憩沉眠.webm', '哈欠连天.webm'],
+      morning: ['超大伸懒腰.webm', '晨间刷牙.webm', '吃早餐.webm', '待机呼吸休闲.webm'],
+      forenoon: ['轻快记录.webm', '待机呼吸休闲.webm', '东张西望.webm', '工作状态-清点归档.webm'],
+      noon: ['吃白饭.webm', '吃午餐.webm', '期待开饭.webm', '原地小憩沉眠.webm'],
+      afternoon: ['原地专心玩魔方.webm', '撸猫.webm', '悠闲哼歌.webm', '荡秋千.webm', '照镜子.webm'],
+      evening: ['待机呼吸休闲.webm', '轻快摇摆舞.webm', '可爱宅舞.webm', '鲸鱼吐泡泡特效.webm', '吃晚餐.webm'],
+      bedtime: ['哈欠连天.webm', '碎碎念-对屏碎碎念.webm', '睡觉-开始.webm', '待机呼吸休闲.webm'],
+    }
+    const CLICK_REACT_CLIPS = [
+      '点击回应-元气挥手.webm',
+      '点击回应-傲娇生气.webm',
+      '点击回应-害羞惊讶.webm',
+      '点击回应-开心跃动.webm',
+      '点击回应-挠痒咯咯笑.webm',
+    ]
+
+    function pickIdleClip(pet, tick) {
+      const slotId = pet && pet.lifeSlot && pet.lifeSlot.id
+      const pool = SLOT_WEBM_POOLS[slotId] || ['待机呼吸休闲.webm', '原地专心玩魔方.webm', '东张西望.webm', '鲸鱼吐泡泡特效.webm']
+      return pool[Math.abs(tick) % pool.length]
+    }
+
     function PetBubbleCard({ pet, index, onRefresh }) {
-      const defaultX = typeof window !== 'undefined' ? Math.max(24, window.innerWidth - 110 - index * 96) : 900
-      const defaultY = typeof window !== 'undefined' ? Math.max(80, window.innerHeight - 150) : 520
+      const size = Math.min(280, Math.max(96, pet.size || 168))
+      const defaultX = typeof window !== 'undefined' ? Math.max(16, window.innerWidth - size - 18) : 980
+      const defaultY =
+        typeof window !== 'undefined'
+          ? Math.max(56, window.innerHeight - size - 68 - index * Math.round(size * 0.92))
+          : 440
       const [pos, setPos] = useState({
         x: typeof pet.x === 'number' ? pet.x : defaultX,
         y: typeof pet.y === 'number' ? pet.y : defaultY,
       })
+      const [hovered, setHovered] = useState(false)
+      const [dragging, setDragging] = useState(false)
       const [open, setOpen] = useState(false)
       const [draft, setDraft] = useState('')
       const [sending, setSending] = useState(false)
       const [statusMsg, setStatusMsg] = useState('')
       const [freshAlert, setFreshAlert] = useState(false)
+      const [reactClip, setReactClip] = useState(null)
+      const [idleTick, setIdleTick] = useState(index)
+      const [videoFailed, setVideoFailed] = useState(false)
       const lastSeenSeqRef = useRef(pet.latestReply ? pet.latestReply.seq : null)
       const dragRef = useRef(null)
 
@@ -1106,15 +1179,33 @@ window.__ModuleLoader__.load({
         }
       }, [pet.x, pet.y])
 
+      // Gently cycle idle animation every 16 seconds like dsh-pet
+      useEffect(() => {
+        const timer = setInterval(() => setIdleTick((n) => n + 1), 16000)
+        return () => clearInterval(timer)
+      }, [])
+
       useEffect(() => {
         const curSeq = pet.latestReply ? pet.latestReply.seq : null
         if (curSeq !== null && lastSeenSeqRef.current !== null && curSeq !== lastSeenSeqRef.current) {
           setFreshAlert(true)
-          const t = setTimeout(() => setFreshAlert(false), 12000)
-          return () => clearTimeout(t)
+          setReactClip('工作状态-雀跃庆祝.webm')
+          const t1 = setTimeout(() => setReactClip(null), 4500)
+          const t2 = setTimeout(() => setFreshAlert(false), 10000)
+          lastSeenSeqRef.current = curSeq
+          return () => {
+            clearTimeout(t1)
+            clearTimeout(t2)
+          }
         }
         lastSeenSeqRef.current = curSeq
       }, [pet.latestReply && pet.latestReply.seq])
+
+      function triggerClickReaction() {
+        const clip = CLICK_REACT_CLIPS[Math.floor(Math.random() * CLICK_REACT_CLIPS.length)]
+        setReactClip(clip)
+        setTimeout(() => setReactClip((cur) => (cur === clip ? null : cur)), 3200)
+      }
 
       function onPointerDown(e) {
         if (e.button !== 0) return
@@ -1126,12 +1217,15 @@ window.__ModuleLoader__.load({
         if (!dragRef.current) return
         const dx = e.clientX - dragRef.current.startX
         const dy = e.clientY - dragRef.current.startY
-        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragRef.current.moved = true
-        const maxX = Math.max(20, (window.innerWidth || 1200) - 86)
-        const maxY = Math.max(20, (window.innerHeight || 800) - 86)
+        if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
+          if (!dragRef.current.moved) setDragging(true)
+          dragRef.current.moved = true
+        }
+        const maxX = Math.max(20, (window.innerWidth || 1200) - size + 16)
+        const maxY = Math.max(20, (window.innerHeight || 800) - size + 16)
         setPos({
-          x: Math.min(maxX, Math.max(12, Math.round(dragRef.current.origX + dx))),
-          y: Math.min(maxY, Math.max(48, Math.round(dragRef.current.origY + dy))),
+          x: Math.min(maxX, Math.max(-16, Math.round(dragRef.current.origX + dx))),
+          y: Math.min(maxY, Math.max(36, Math.round(dragRef.current.origY + dy))),
         })
       }
 
@@ -1141,8 +1235,10 @@ window.__ModuleLoader__.load({
         const finalX = pos.x
         const finalY = pos.y
         dragRef.current = null
+        setDragging(false)
         try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
         if (!wasMoved) {
+          triggerClickReaction()
           setOpen((v) => !v)
           setFreshAlert(false)
           return
@@ -1159,17 +1255,21 @@ window.__ModuleLoader__.load({
         const text = draft.trim()
         if (!text || sending) return
         setSending(true)
-        setStatusMsg('正在发进她的专属会话…')
+        setReactClip('工作状态-思考冒泡.webm')
+        setStatusMsg('已发往她的专属会话，思考中…')
         try {
           await apiFetch(`/pets/${encodeURIComponent(pet.id)}/chat`, {
             method: 'POST',
             body: JSON.stringify({ text }),
           })
           setDraft('')
-          setStatusMsg('已送达她的会话，等待回复…')
-          setTimeout(() => onRefresh(), 1800)
-          setTimeout(() => onRefresh(), 5000)
+          setTimeout(() => onRefresh(), 2000)
+          setTimeout(() => {
+            setReactClip(null)
+            onRefresh()
+          }, 5500)
         } catch (err) {
+          setReactClip(null)
           setStatusMsg(`发送失败：${err.message}`)
         } finally {
           setSending(false)
@@ -1187,6 +1287,7 @@ window.__ModuleLoader__.load({
       }
 
       async function handleWakeTest() {
+        setReactClip('工作状态-思考冒泡.webm')
         setStatusMsg('正在戳她冒泡…')
         try {
           await apiFetch(`/session/${encodeURIComponent(pet.sessionId)}/wakeup/trigger`, {
@@ -1194,11 +1295,28 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({}),
           })
           setStatusMsg('已唤起，稍等她开口…')
-          setTimeout(() => onRefresh(), 2500)
+          setTimeout(() => {
+            setReactClip(null)
+            onRefresh()
+          }, 3000)
         } catch (err) {
+          setReactClip(null)
           setStatusMsg(`失败：${err.message}`)
         }
       }
+
+      const activeClip = dragging
+        ? '被鼠标拖拽悬空反馈.webm'
+        : reactClip || pickIdleClip(pet, idleTick)
+      const useWebm = pet.skinMode !== 'image' && pet.hasWebmPack && !videoFailed
+      const clipUrl = `${API_BASE}/pet-webm/${encodeURIComponent(pet.id)}/${encodeURIComponent(activeClip)}`
+
+      const hue = Number(pet.hueRotate) || 0
+      const visualFilter =
+        (hue ? `hue-rotate(${hue}deg) saturate(0.92) ` : '') +
+        (dragging
+          ? 'drop-shadow(0 16px 22px rgba(30,25,60,0.28))'
+          : 'drop-shadow(0 6px 14px rgba(30,25,60,0.16))')
 
       const bubbleText =
         (freshAlert && pet.latestReply && pet.latestReply.text) ||
@@ -1206,41 +1324,50 @@ window.__ModuleLoader__.load({
         (pet.latestReply && pet.latestReply.text) ||
         pet.activity ||
         ''
-      const shortBubble = bubbleText.length > 34 ? bubbleText.slice(0, 34) + '…' : bubbleText
-      const popoverOnLeft = typeof window !== 'undefined' && pos.x > window.innerWidth * 0.52
-      const size = pet.size || 74
+      const shortBubble = bubbleText.length > 36 ? bubbleText.slice(0, 36) + '…' : bubbleText
+      const showBubble = !open && !dragging && Boolean(shortBubble) && (hovered || freshAlert)
+      const popoverOnLeft = typeof window !== 'undefined' && pos.x > window.innerWidth * 0.48
 
       return h(
         'div',
         {
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
           style: {
             position: 'fixed',
             left: `${pos.x}px`,
             top: `${pos.y}px`,
             pointerEvents: 'auto',
             userSelect: 'none',
-            zIndex: open ? 45 : 41,
+            zIndex: open ? 48 : dragging ? 47 : 41,
           },
         },
-        // Speech bubble preview when popover is closed
-        !open && shortBubble
+        // dsh-pet style soft milky-white frosted speech bubble (only on hover or fresh reply — never blocks reading!)
+        showBubble
           ? h(
               'div',
               {
-                onClick: () => { setOpen(true); setFreshAlert(false) },
+                onClick: () => {
+                  setOpen(true)
+                  setFreshAlert(false)
+                },
                 style: {
                   position: 'absolute',
-                  bottom: `${size + 8}px`,
-                  right: popoverOnLeft ? '0px' : 'auto',
-                  left: popoverOnLeft ? 'auto' : '0px',
-                  maxWidth: '200px',
-                  padding: '6px 9px',
-                  borderRadius: '11px',
-                  fontSize: '11px',
-                  lineHeight: 1.4,
-                  background: freshAlert ? 'rgba(217, 79, 122, 0.94)' : 'rgba(28, 24, 42, 0.88)',
-                  color: '#fff',
-                  boxShadow: '0 6px 18px rgba(0,0,0,0.22)',
+                  bottom: `${size - 4}px`,
+                  right: popoverOnLeft ? '8px' : 'auto',
+                  left: popoverOnLeft ? 'auto' : '8px',
+                  maxWidth: '215px',
+                  padding: '8px 12px',
+                  borderRadius: '16px',
+                  fontSize: '12px',
+                  lineHeight: 1.45,
+                  background: 'rgba(255, 255, 255, 0.94)',
+                  backdropFilter: 'blur(10px)',
+                  color: '#2b2640',
+                  border: freshAlert
+                    ? '1.5px solid rgba(217, 79, 122, 0.55)'
+                    : '1px solid rgba(110, 130, 185, 0.28)',
+                  boxShadow: '0 8px 24px rgba(45, 55, 95, 0.14)',
                   cursor: 'pointer',
                   whiteSpace: 'normal',
                   wordBreak: 'break-word',
@@ -1250,26 +1377,27 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        // Quick-chat direct session popover
+        // Quick-chat direct session popover (clean light frosted card)
         open
           ? h(
               'div',
               {
                 style: {
                   position: 'absolute',
-                  bottom: `${size + 10}px`,
-                  right: popoverOnLeft ? '0px' : 'auto',
-                  left: popoverOnLeft ? 'auto' : '0px',
-                  width: '280px',
-                  borderRadius: '12px',
-                  border: '1px solid rgba(128,128,128,0.28)',
-                  background: 'var(--dsh-surface-elevated, #ffffff)',
-                  color: 'var(--dsh-text-primary, #1f1b2e)',
-                  boxShadow: '0 12px 32px rgba(0,0,0,0.22)',
-                  padding: '10px',
+                  bottom: `${size + 4}px`,
+                  right: popoverOnLeft ? '4px' : 'auto',
+                  left: popoverOnLeft ? 'auto' : '4px',
+                  width: '292px',
+                  borderRadius: '16px',
+                  border: '1px solid rgba(120, 135, 180, 0.26)',
+                  background: 'rgba(255, 255, 255, 0.96)',
+                  backdropFilter: 'blur(14px)',
+                  color: '#231f36',
+                  boxShadow: '0 14px 36px rgba(35, 42, 78, 0.18)',
+                  padding: '12px',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: '7px',
+                  gap: '8px',
                   fontSize: '12px',
                   userSelect: 'text',
                 },
@@ -1282,13 +1410,13 @@ window.__ModuleLoader__.load({
                   { style: { fontWeight: 700, display: 'flex', alignItems: 'center', gap: '5px' } },
                   h('span', null, pet.emoji || '🌙'),
                   h('span', null, pet.name),
-                  h('span', { style: styles.pill('rgba(217,79,122,0.14)', '#d94f7a') }, pet.mood || '在线'),
+                  h('span', { style: styles.pill('rgba(95, 132, 220, 0.14)', '#476bc2') }, pet.mood || '在线'),
                 ),
                 h(
                   'button',
                   {
                     type: 'button',
-                    style: { ...styles.btn(false), padding: '1px 6px' },
+                    style: { ...styles.btn(false), padding: '1px 6px', borderRadius: '999px' },
                     onClick: () => setOpen(false),
                   },
                   '×',
@@ -1297,7 +1425,7 @@ window.__ModuleLoader__.load({
               pet.lifeSlot
                 ? h(
                     'div',
-                    { style: { ...styles.muted, fontSize: '10.5px' } },
+                    { style: { ...styles.muted, fontSize: '11px' } },
                     `${pet.lifeSlot.icon || ''} ${pet.lifeSlot.label} · ${pet.activity || ''}`,
                   )
                 : null,
@@ -1305,24 +1433,24 @@ window.__ModuleLoader__.load({
                 'div',
                 {
                   style: {
-                    padding: '7px 8px',
-                    borderRadius: '8px',
-                    background: 'rgba(128,128,128,0.08)',
-                    maxHeight: '130px',
+                    padding: '8px 10px',
+                    borderRadius: '11px',
+                    background: 'rgba(95, 125, 200, 0.07)',
+                    maxHeight: '136px',
                     overflowY: 'auto',
                     whiteSpace: 'pre-wrap',
                     fontSize: '11.5px',
-                    lineHeight: 1.45,
+                    lineHeight: 1.5,
                   },
                 },
                 (pet.latestReply && pet.latestReply.text) || `「${pet.innerThought || '在等你开口呢…'}」`,
               ),
               h(
                 'div',
-                { style: { display: 'flex', gap: '5px' } },
+                { style: { display: 'flex', gap: '6px' } },
                 h('input', {
-                  style: styles.input,
-                  placeholder: `直接发给${pet.name}的专属会话…`,
+                  style: { ...styles.input, borderRadius: '10px', background: '#fff' },
+                  placeholder: `发给${pet.name}的专属会话…`,
                   value: draft,
                   onChange: (e) => setDraft(e.target.value),
                   onKeyDown: (e) => {
@@ -1337,7 +1465,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     disabled: sending || !draft.trim(),
-                    style: styles.btn(true),
+                    style: { ...styles.btn(true), borderRadius: '10px', background: '#5b76d6' },
                     onClick: handleSendDirect,
                   },
                   '发',
@@ -1351,73 +1479,103 @@ window.__ModuleLoader__.load({
                   { style: { display: 'flex', gap: '5px' } },
                   h(
                     'button',
-                    { type: 'button', style: { ...styles.btn(false), padding: '2px 7px', fontSize: '10.5px' }, onClick: handleWakeTest },
-                    '冒泡测试',
+                    { type: 'button', style: { ...styles.btn(false), padding: '2px 8px', fontSize: '10.5px', borderRadius: '8px' }, onClick: handleWakeTest },
+                    '戳她冒泡',
                   ),
                   h(
                     'button',
-                    { type: 'button', style: { ...styles.btn(false), padding: '2px 7px', fontSize: '10.5px' }, onClick: handleHidePet },
+                    { type: 'button', style: { ...styles.btn(false), padding: '2px 8px', fontSize: '10.5px', borderRadius: '8px' }, onClick: handleHidePet },
                     '暂时收起',
                   ),
                 ),
-                h('span', { style: styles.muted }, '直连会话'),
+                h('span', { style: styles.muted }, '直连人格会话'),
               ),
-              statusMsg ? h('div', { style: { ...styles.muted, color: '#7c5cbf', fontSize: '10.5px' } }, statusMsg) : null,
+              statusMsg ? h('div', { style: { ...styles.muted, color: '#5b76d6', fontSize: '10.5px' } }, statusMsg) : null,
             )
           : null,
 
-        // Draggable Floating Pet Avatar
+        // Pure transparent frameless dsh-pet style animated character!
         h(
           'div',
           {
             onPointerDown,
             onPointerMove,
             onPointerUp,
-            title: `${pet.name}（拖动移动，点击直接向她的专属会话发消息）`,
+            title: `${pet.name}（拖我换位置，点我和我直连聊天）`,
             style: {
               width: `${size}px`,
               height: `${size}px`,
-              borderRadius: '50%',
-              border: freshAlert ? '2.5px solid #d94f7a' : '2px solid rgba(107, 75, 138, 0.55)',
-              background: 'linear-gradient(135deg, rgba(59,47,99,0.92), rgba(107,75,138,0.92))',
-              boxShadow: freshAlert
-                ? '0 0 0 4px rgba(217, 79, 122, 0.28), 0 8px 20px rgba(0,0,0,0.28)'
-                : '0 8px 20px rgba(0,0,0,0.24)',
-              cursor: 'grab',
+              background: 'transparent',
+              border: 'none',
+              cursor: dragging ? 'grabbing' : 'grab',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              overflow: 'hidden',
               position: 'relative',
+              transform: dragging ? 'scale(1.04)' : hovered ? 'scale(1.03)' : 'scale(1)',
+              transition: dragging ? 'none' : 'transform 160ms ease',
             },
           },
-          pet.avatarUrl
-            ? h('img', {
-                src: pet.avatarUrl,
-                alt: pet.name,
+          useWebm
+            ? h('video', {
+                key: clipUrl,
+                src: clipUrl,
+                autoPlay: true,
+                loop: true,
+                muted: true,
+                playsInline: true,
                 draggable: false,
-                style: { width: '100%', height: '100%', objectFit: 'cover', pointerEvents: 'none' },
+                onError: () => setVideoFailed(true),
+                style: {
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'contain',
+                  background: 'transparent',
+                  pointerEvents: 'none',
+                  filter: visualFilter,
+                },
               })
-            : h('span', { style: { fontSize: `${Math.round(size * 0.48)}px`, lineHeight: 1 } }, pet.emoji || '🌙'),
-          h(
-            'div',
-            {
-              style: {
-                position: 'absolute',
-                bottom: '2px',
-                left: '50%',
-                transform: 'translateX(-50%)',
-                background: 'rgba(20, 16, 32, 0.78)',
-                color: '#fff',
-                fontSize: '9.5px',
-                fontWeight: 600,
-                padding: '0px 6px',
-                borderRadius: '999px',
-                whiteSpace: 'nowrap',
-              },
-            },
-            pet.name,
-          ),
+            : pet.avatarUrl
+              ? h('img', {
+                  src: pet.avatarUrl,
+                  alt: pet.name,
+                  draggable: false,
+                  style: {
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                    background: 'transparent',
+                    pointerEvents: 'none',
+                    filter: visualFilter,
+                  },
+                })
+              : h('span', { style: { fontSize: `${Math.round(size * 0.45)}px`, lineHeight: 1, filter: visualFilter } }, pet.emoji || '🌙'),
+          // Subtle floating name pill ONLY on hover (spotless when idle!)
+          hovered && !dragging
+            ? h(
+                'div',
+                {
+                  style: {
+                    position: 'absolute',
+                    bottom: '2px',
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    background: 'rgba(255, 255, 255, 0.9)',
+                    backdropFilter: 'blur(6px)',
+                    color: '#2b2640',
+                    border: '1px solid rgba(110, 130, 185, 0.25)',
+                    boxShadow: '0 2px 8px rgba(30,40,80,0.12)',
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                    padding: '1px 8px',
+                    borderRadius: '999px',
+                    whiteSpace: 'nowrap',
+                    pointerEvents: 'none',
+                  },
+                },
+                `${pet.emoji || ''} ${pet.name}`,
+              )
+            : null,
         ),
       )
     }

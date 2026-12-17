@@ -7,6 +7,8 @@ import {
   deleteEpisode,
   ensureWorkspaceCompanion,
   findPersonaAvatarFile,
+  getPersonaDir,
+  getPluginHomeDir,
   getSessionBinding,
   listPersonas,
   loadBindings,
@@ -137,6 +139,7 @@ function enrichPetsList(ctx) {
       const bundle = readFullPersonaBundle(pet.cwd, pet.personaId)
       const avatarPath = findPersonaAvatarFile(pet.cwd, bundle.personaId)
       const latestReply = getLatestAssistantReply(ctx, pet.sessionId)
+      const webmClips = listAvailableWebmClips(pet.cwd, bundle.personaId)
       out.push({
         ...pet,
         personaId: bundle.personaId,
@@ -144,6 +147,7 @@ function enrichPetsList(ctx) {
         nickname: bundle.persona.meta.nickname,
         emoji: bundle.persona.meta.avatar || '🌙',
         hasCustomAvatar: Boolean(avatarPath),
+        hasWebmPack: webmClips.length > 0,
         avatarUrl: avatarPath ? `/dsh-persona/pet-avatar/${encodeURIComponent(pet.id)}?t=${Math.floor(fs.statSync(avatarPath).mtimeMs)}` : null,
         mood: bundle.state.effectiveMood || bundle.state.mood,
         intensity: bundle.state.effectiveIntensity || bundle.state.intensity || 2,
@@ -165,6 +169,47 @@ const MIME_BY_EXT = {
   '.webp': 'image/webp',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webm': 'video/webm',
+}
+
+/** Locate available transparent VP9-alpha .webm animation directories (persona-local first, then local dsh-pet packs). */
+function resolveWebmDirs(workspaceCwd, personaId) {
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  const candidates = [
+    workspaceCwd && personaId ? path.join(getPersonaDir(workspaceCwd, personaId), 'webm') : null,
+    path.join(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-pet', 'assets', 'webm'),
+    path.join(dshHome, 'profiles', 'web', 'node_modules', 'dsh-pet', 'assets', 'webm'),
+    'D:\\dsh-desktoppet\\大肥鱼桌宠\\dsh-pet\\assets\\webm',
+  ].filter(Boolean)
+  return candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory()
+    } catch {
+      return false
+    }
+  })
+}
+
+function findWebmFile(workspaceCwd, personaId, clipName) {
+  const safeName = path.basename(String(clipName || ''))
+  if (!safeName.endsWith('.webm')) return null
+  for (const dir of resolveWebmDirs(workspaceCwd, personaId)) {
+    const full = path.join(dir, safeName)
+    if (fs.existsSync(full)) return full
+  }
+  return null
+}
+
+function listAvailableWebmClips(workspaceCwd, personaId) {
+  const set = new Set()
+  for (const dir of resolveWebmDirs(workspaceCwd, personaId)) {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (f.endsWith('.webm')) set.add(f)
+      }
+    } catch {}
+  }
+  return Array.from(set)
 }
 
 /**
@@ -304,6 +349,25 @@ export function apply(root) {
               'Cache-Control': 'no-store',
             })
             res.end(fs.readFileSync(avatarPath))
+            return
+          }
+
+          // Stream transparent VP9-alpha .webm animation clip for a pet
+          const petWebmMatch = relPath.match(/^\/pet-webm\/([^/]+)\/(.+)$/)
+          if (petWebmMatch && method === 'GET') {
+            const petId = decodeURIComponent(petWebmMatch[1])
+            const clipName = decodeURIComponent(petWebmMatch[2])
+            const pet = loadPetsRegistry().find((p) => p.id === petId || p.sessionId === petId)
+            if (!pet) return sendJson(res, 404, { error: 'Pet not found' })
+            const fullPath = findWebmFile(pet.cwd, pet.personaId, clipName)
+            if (!fullPath) return sendJson(res, 404, { error: 'Clip not found' })
+            const stat = fs.statSync(fullPath)
+            res.writeHead(200, {
+              'Content-Type': 'video/webm',
+              'Content-Length': stat.size,
+              'Cache-Control': 'public, max-age=3600',
+            })
+            fs.createReadStream(fullPath).pipe(res)
             return
           }
 

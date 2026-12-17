@@ -605,13 +605,17 @@ export function upsertPetBinding(petInput) {
   const id = petInput.id ? String(petInput.id) : `pet-${sanitizePersonaId(petInput.personaId || sessionId.slice(0, 12))}-${sessionId.slice(-6)}`
   const idx = pets.findIndex((p) => p.id === id || p.sessionId === sessionId)
   const prev = idx >= 0 ? pets[idx] : {}
+  const personaId = sanitizePersonaId(petInput.personaId || prev.personaId || DEFAULT_PERSONA_ID)
+  const defaultHue = personaId === 'linxi' ? 38 : 0
   const next = {
     id: prev.id || id,
     sessionId,
     cwd: petInput.cwd || prev.cwd || '',
-    personaId: sanitizePersonaId(petInput.personaId || prev.personaId || DEFAULT_PERSONA_ID),
+    personaId,
     visible: petInput.visible !== undefined ? Boolean(petInput.visible) : prev.visible !== false,
-    size: petInput.size !== undefined ? Math.min(160, Math.max(48, Math.round(Number(petInput.size) || 76))) : prev.size || 76,
+    size: petInput.size !== undefined ? Math.min(280, Math.max(96, Math.round(Number(petInput.size) || 168))) : prev.size || 168,
+    hueRotate: petInput.hueRotate !== undefined ? Math.round(Number(petInput.hueRotate) || 0) : (prev.hueRotate ?? defaultHue),
+    skinMode: petInput.skinMode || prev.skinMode || 'webm',
     x: petInput.x !== undefined ? petInput.x : (prev.x ?? null),
     y: petInput.y !== undefined ? petInput.y : (prev.y ?? null),
     updatedAt: new Date().toISOString(),
