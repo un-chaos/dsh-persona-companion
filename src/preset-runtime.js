@@ -17,6 +17,7 @@ import {
   sanitizePersonaId,
   setSessionBinding,
   updatePersonaState,
+  updateRoutineSlot,
   updateWakeupConfig,
 } from './store.js'
 import { archiveAndConsolidateSession } from './archiver.js'
@@ -109,6 +110,40 @@ export function apply(ctx) {
       const { cwd, personaId } = resolveActive()
       const next = updatePersonaState(cwd, personaId, args || {})
       return `状态已更新：${next.mood}（${next.effectiveIntensity}/5）· ${next.activity}`
+    },
+  })
+
+  ctx.tools.register({
+    name: 'companion_update_routine',
+    description:
+      '自主改写角色自己 24 小时生活周期（routine.json）中某个时段的活动、默认心情、语气、精力或起止时间。当你迷上新事情、想调整作息、或与对方有了新的日常约定，可调用本工具更新对应时段。',
+    parameters: {
+      type: 'object',
+      properties: {
+        slotId: {
+          type: 'string',
+          description: '时段 ID（如 deep-night / morning / forenoon / noon / afternoon / evening / bedtime）或时段中文名',
+        },
+        label: { type: 'string', description: '时段名称（可选）' },
+        icon: { type: 'string', description: '时段图标 emoji（可选）' },
+        start: { type: 'string', description: '开始时间 HH:MM（可选）' },
+        end: { type: 'string', description: '结束时间 HH:MM（可选）' },
+        energy: { type: 'integer', description: '精力值 1~5（可选）', minimum: 1, maximum: 5 },
+        mood: { type: 'string', description: '该时段默认心情（可选）' },
+        activity: { type: 'string', description: '该时段平时在做什么（可选）' },
+        tone: { type: 'string', description: '该时段说话语气基调（可选）' },
+      },
+      required: ['slotId'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value ?? 'ok') }],
+    },
+    async execute(args) {
+      const { cwd, personaId } = resolveActive()
+      const { slot } = updateRoutineSlot(cwd, personaId, args || {})
+      return `作息已更新：${slot.icon} ${slot.label}（${slot.start}-${slot.end} · 精力${slot.energy}/5）→ ${slot.activity}`
     },
   })
 

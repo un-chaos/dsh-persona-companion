@@ -38,6 +38,10 @@ export function getBindingsFile() {
   return path.join(getPluginHomeDir(), 'bindings.json')
 }
 
+export function getPetsFile() {
+  return path.join(getPluginHomeDir(), 'pets.json')
+}
+
 /** Sanitize persona IDs to safe filesystem slugs. */
 export function sanitizePersonaId(raw) {
   const cleaned = String(raw || '')
@@ -534,6 +538,129 @@ export function saveRoutine(workspaceCwd, personaId, routinePatch) {
   return next
 }
 
+const VALID_HHMM = /^([01]?\d|2[0-4]):([0-5]\d)$/
+
+/** Safely update (or append) one slot in the character's 24h Life Cycle routine.json. */
+export function updateRoutineSlot(workspaceCwd, personaId, patch) {
+  const cur = readRoutine(workspaceCwd, personaId)
+  const slots = cur.slots.map((s) => ({ ...s }))
+  const slotId = String(patch?.slotId || patch?.id || '').trim()
+  if (!slotId) throw new Error('slotId is required')
+
+  const idx = slots.findIndex((s) => s.id === slotId || s.label === slotId)
+  const sanitizeTime = (v, fallback) => {
+    const s = String(v || '').trim()
+    return VALID_HHMM.test(s) ? s.padStart(5, '0') : fallback
+  }
+
+  let updatedSlot
+  if (idx >= 0) {
+    const prev = slots[idx]
+    updatedSlot = {
+      ...prev,
+      ...(patch.label !== undefined && String(patch.label).trim() ? { label: String(patch.label).trim() } : {}),
+      ...(patch.icon !== undefined && String(patch.icon).trim() ? { icon: String(patch.icon).trim() } : {}),
+      ...(patch.start !== undefined ? { start: sanitizeTime(patch.start, prev.start) } : {}),
+      ...(patch.end !== undefined ? { end: sanitizeTime(patch.end, prev.end) } : {}),
+      ...(patch.energy !== undefined ? { energy: Math.min(5, Math.max(1, Math.round(Number(patch.energy) || prev.energy))) } : {}),
+      ...(patch.mood !== undefined && String(patch.mood).trim() ? { mood: String(patch.mood).trim() } : {}),
+      ...(patch.activity !== undefined && String(patch.activity).trim() ? { activity: String(patch.activity).trim() } : {}),
+      ...(patch.tone !== undefined && String(patch.tone).trim() ? { tone: String(patch.tone).trim() } : {}),
+    }
+    slots[idx] = updatedSlot
+  } else {
+    updatedSlot = {
+      id: sanitizePersonaId(slotId),
+      label: String(patch.label || slotId).trim(),
+      icon: String(patch.icon || '✨').trim(),
+      start: sanitizeTime(patch.start, '14:00'),
+      end: sanitizeTime(patch.end, '16:00'),
+      energy: Math.min(5, Math.max(1, Math.round(Number(patch.energy) || 3))),
+      mood: String(patch.mood || '自在').trim(),
+      activity: String(patch.activity || '按自己的节奏做喜欢的事').trim(),
+      tone: String(patch.tone || '自然口语').trim(),
+    }
+    slots.push(updatedSlot)
+  }
+
+  const saved = saveRoutine(workspaceCwd, personaId, { slots })
+  return { routine: saved, slot: updatedSlot }
+}
+
+/** Multi-pet registry: each floating pet binds directly to one real companion sessionId. */
+export function loadPetsRegistry() {
+  const data = readJsonSafe(getPetsFile(), { pets: [] })
+  return Array.isArray(data?.pets) ? data.pets : []
+}
+
+export function savePetsRegistry(pets) {
+  writeFileAtomicSync(getPetsFile(), JSON.stringify({ pets }, null, 2) + '\n')
+  return pets
+}
+
+export function upsertPetBinding(petInput) {
+  const pets = loadPetsRegistry()
+  const sessionId = String(petInput?.sessionId || '').trim()
+  if (!sessionId) throw new Error('sessionId is required to bind a pet')
+  const id = petInput.id ? String(petInput.id) : `pet-${sanitizePersonaId(petInput.personaId || sessionId.slice(0, 12))}-${sessionId.slice(-6)}`
+  const idx = pets.findIndex((p) => p.id === id || p.sessionId === sessionId)
+  const prev = idx >= 0 ? pets[idx] : {}
+  const next = {
+    id: prev.id || id,
+    sessionId,
+    cwd: petInput.cwd || prev.cwd || '',
+    personaId: sanitizePersonaId(petInput.personaId || prev.personaId || DEFAULT_PERSONA_ID),
+    visible: petInput.visible !== undefined ? Boolean(petInput.visible) : prev.visible !== false,
+    size: petInput.size !== undefined ? Math.min(160, Math.max(48, Math.round(Number(petInput.size) || 76))) : prev.size || 76,
+    x: petInput.x !== undefined ? petInput.x : (prev.x ?? null),
+    y: petInput.y !== undefined ? petInput.y : (prev.y ?? null),
+    updatedAt: new Date().toISOString(),
+  }
+  if (idx >= 0) pets[idx] = next
+  else pets.push(next)
+  savePetsRegistry(pets)
+  return next
+}
+
+export function removePetBinding(petIdOrSessionId) {
+  const pets = loadPetsRegistry()
+  const next = pets.filter((p) => p.id !== petIdOrSessionId && p.sessionId !== petIdOrSessionId)
+  if (next.length === pets.length) return false
+  savePetsRegistry(next)
+  return true
+}
+
+const AVATAR_EXTS = ['.png', '.gif', '.webp', '.jpg', '.jpeg']
+
+export function findPersonaAvatarFile(workspaceCwd, personaId) {
+  const dir = getPersonaDir(workspaceCwd, personaId)
+  for (const ext of AVATAR_EXTS) {
+    const candidate = path.join(dir, `avatar${ext}`)
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+export function savePersonaAvatarDataUrl(workspaceCwd, personaId, dataUrl) {
+  const m = String(dataUrl || '').match(/^data:image\/(png|gif|webp|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/)
+  if (!m) throw new Error('仅支持 PNG / GIF / WebP / JPG 图片')
+  const ext = m[1] === 'jpeg' ? '.jpg' : `.${m[1]}`
+  const buf = Buffer.from(m[2], 'base64')
+  if (buf.length > 4 * 1024 * 1024) throw new Error('图片过大（上限 4 MB）')
+  const dir = getPersonaDir(workspaceCwd, personaId)
+  fs.mkdirSync(dir, { recursive: true })
+  // Remove older avatar.* with different extension
+  for (const oldExt of AVATAR_EXTS) {
+    const oldPath = path.join(dir, `avatar${oldExt}`)
+    if (oldExt !== ext && fs.existsSync(oldPath)) {
+      try { fs.unlinkSync(oldPath) } catch {}
+    }
+  }
+  const target = path.join(dir, `avatar${ext}`)
+  fs.writeFileSync(target, buf)
+  return target
+}
+
 export function readWakeupConfig(workspaceCwd, personaId) {
   const files = ensurePersonaFiles(workspaceCwd, personaId)
   const raw = readJsonSafe(files.wakeupPath, DEFAULT_WAKEUP)
@@ -782,6 +909,7 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
     '## 内在纪律',
     '- 始终以角色身份自然回应，保持连贯口吻，绝不提及“系统提示词”“工具调用”“JSON”或以客服/工程汇报体破坏沉浸感。',
     '- 心情或正在做的事有明显变化时，可静默调用 `companion_update_status` 同步给右侧状态栏。',
+    '- 如果你有了新的兴趣、新计划、或和对方约定了新的日常习惯，可以主动调用 `companion_update_routine` 改写自己 24 小时作息表中对应时段的活动、心情与语气。',
     '- 仅当出现值得长期记住的新偏好、约定、雷区或重要经历时，才调用 `companion_save_memory` 记录；切忌记流水账。',
   )
 

@@ -149,11 +149,13 @@ window.__ModuleLoader__.load({
       const sessionId = props && props.sessionId
       const [active, setActive] = useState(false)
       const [bundle, setBundle] = useState(null)
+      const [petBinding, setPetBinding] = useState(null)
       const [tab, setTab] = useState('status')
       const [memSub, setMemSub] = useState('episodes')
       const [search, setSearch] = useState('')
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState(false)
+      const fileInputRef = useRef(null)
 
       // Editable drafts
       const [editingPersona, setEditingPersona] = useState(false)
@@ -178,10 +180,12 @@ window.__ModuleLoader__.load({
             if (!data.active) {
               setActive(false)
               setBundle(null)
+              setPetBinding(null)
               return
             }
             setActive(true)
             setBundle(data.bundle)
+            setPetBinding(data.pet || null)
             if (!editingAnyRef.current) {
               setPersonaDraft(data.bundle.persona.raw || '')
               setRelDraft(data.bundle.relationship || '')
@@ -305,6 +309,74 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function handleTogglePetWidget() {
+        setBusy(true)
+        try {
+          if (petBinding && petBinding.visible) {
+            await apiFetch(`/pets/${encodeURIComponent(petBinding.id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ visible: false }),
+            })
+            setPetBinding({ ...petBinding, visible: false })
+            setNotice('已暂时收回悬浮桌宠（绑定保留）')
+          } else {
+            const res = await apiFetch('/pets', {
+              method: 'POST',
+              body: JSON.stringify({
+                sessionId,
+                cwd: bundle.workspaceCwd,
+                personaId: bundle.personaId,
+                visible: true,
+              }),
+            })
+            setPetBinding(res.pet || null)
+            setNotice(`已将「${persona.meta.name}」放出来当悬浮桌宠，直连本会话！`)
+          }
+        } catch (err) {
+          setNotice(`桌宠操作失败：${err.message}`)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function handleUploadAvatar(e) {
+        const file = e.target.files && e.target.files[0]
+        e.target.value = ''
+        if (!file) return
+        setBusy(true)
+        try {
+          let activePet = petBinding
+          if (!activePet) {
+            const created = await apiFetch('/pets', {
+              method: 'POST',
+              body: JSON.stringify({
+                sessionId,
+                cwd: bundle.workspaceCwd,
+                personaId: bundle.personaId,
+                visible: true,
+              }),
+            })
+            activePet = created.pet
+            setPetBinding(activePet)
+          }
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => resolve(String(reader.result || ''))
+            reader.onerror = () => reject(new Error('读取图片失败'))
+            reader.readAsDataURL(file)
+          })
+          await apiFetch(`/pets/${encodeURIComponent(activePet.id)}/avatar`, {
+            method: 'POST',
+            body: JSON.stringify({ dataUrl }),
+          })
+          setNotice('桌宠立绘已更新！')
+        } catch (err) {
+          setNotice(`上传立绘失败：${err.message}`)
+        } finally {
+          setBusy(false)
+        }
+      }
+
       async function handleUpdateWakeup(patch, msg) {
         await handleSave('wakeup', patch, msg || '自动唤起设置已保存')
       }
@@ -405,6 +477,38 @@ window.__ModuleLoader__.load({
           persona.meta.tagline
             ? h('div', { style: { ...styles.muted, marginTop: '6px' } }, persona.meta.tagline)
             : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: '5px', marginTop: '8px', alignItems: 'center' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                style: { ...styles.btn(Boolean(petBinding && petBinding.visible)), flex: 1, fontSize: '10.5px', padding: '4px 6px' },
+                onClick: handleTogglePetWidget,
+              },
+              petBinding && petBinding.visible ? '🐾 收回悬浮桌宠' : '🐾 放出来当桌宠（直连本会话）',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                style: { ...styles.btn(false), fontSize: '10.5px', padding: '4px 7px' },
+                onClick: () => fileInputRef.current && fileInputRef.current.click(),
+                title: '上传自定义桌宠立绘 / 头像（支持 PNG / GIF / WebP / JPG）',
+              },
+              '🖼️ 立绘',
+            ),
+            h('input', {
+              ref: fileInputRef,
+              type: 'file',
+              accept: 'image/png,image/gif,image/webp,image/jpeg',
+              style: { display: 'none' },
+              onChange: handleUploadAvatar,
+            }),
+          ),
           showNewPersona
             ? h(
                 'div',
@@ -981,6 +1085,376 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function PetBubbleCard({ pet, index, onRefresh }) {
+      const defaultX = typeof window !== 'undefined' ? Math.max(24, window.innerWidth - 110 - index * 96) : 900
+      const defaultY = typeof window !== 'undefined' ? Math.max(80, window.innerHeight - 150) : 520
+      const [pos, setPos] = useState({
+        x: typeof pet.x === 'number' ? pet.x : defaultX,
+        y: typeof pet.y === 'number' ? pet.y : defaultY,
+      })
+      const [open, setOpen] = useState(false)
+      const [draft, setDraft] = useState('')
+      const [sending, setSending] = useState(false)
+      const [statusMsg, setStatusMsg] = useState('')
+      const [freshAlert, setFreshAlert] = useState(false)
+      const lastSeenSeqRef = useRef(pet.latestReply ? pet.latestReply.seq : null)
+      const dragRef = useRef(null)
+
+      useEffect(() => {
+        if (typeof pet.x === 'number' && typeof pet.y === 'number' && !dragRef.current) {
+          setPos({ x: pet.x, y: pet.y })
+        }
+      }, [pet.x, pet.y])
+
+      useEffect(() => {
+        const curSeq = pet.latestReply ? pet.latestReply.seq : null
+        if (curSeq !== null && lastSeenSeqRef.current !== null && curSeq !== lastSeenSeqRef.current) {
+          setFreshAlert(true)
+          const t = setTimeout(() => setFreshAlert(false), 12000)
+          return () => clearTimeout(t)
+        }
+        lastSeenSeqRef.current = curSeq
+      }, [pet.latestReply && pet.latestReply.seq])
+
+      function onPointerDown(e) {
+        if (e.button !== 0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y, moved: false }
+      }
+
+      function onPointerMove(e) {
+        if (!dragRef.current) return
+        const dx = e.clientX - dragRef.current.startX
+        const dy = e.clientY - dragRef.current.startY
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragRef.current.moved = true
+        const maxX = Math.max(20, (window.innerWidth || 1200) - 86)
+        const maxY = Math.max(20, (window.innerHeight || 800) - 86)
+        setPos({
+          x: Math.min(maxX, Math.max(12, Math.round(dragRef.current.origX + dx))),
+          y: Math.min(maxY, Math.max(48, Math.round(dragRef.current.origY + dy))),
+        })
+      }
+
+      async function onPointerUp(e) {
+        if (!dragRef.current) return
+        const wasMoved = dragRef.current.moved
+        const finalX = pos.x
+        const finalY = pos.y
+        dragRef.current = null
+        try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+        if (!wasMoved) {
+          setOpen((v) => !v)
+          setFreshAlert(false)
+          return
+        }
+        try {
+          await apiFetch(`/pets/${encodeURIComponent(pet.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ x: finalX, y: finalY }),
+          })
+        } catch {}
+      }
+
+      async function handleSendDirect() {
+        const text = draft.trim()
+        if (!text || sending) return
+        setSending(true)
+        setStatusMsg('正在发进她的专属会话…')
+        try {
+          await apiFetch(`/pets/${encodeURIComponent(pet.id)}/chat`, {
+            method: 'POST',
+            body: JSON.stringify({ text }),
+          })
+          setDraft('')
+          setStatusMsg('已送达她的会话，等待回复…')
+          setTimeout(() => onRefresh(), 1800)
+          setTimeout(() => onRefresh(), 5000)
+        } catch (err) {
+          setStatusMsg(`发送失败：${err.message}`)
+        } finally {
+          setSending(false)
+        }
+      }
+
+      async function handleHidePet() {
+        try {
+          await apiFetch(`/pets/${encodeURIComponent(pet.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ visible: false }),
+          })
+          onRefresh()
+        } catch {}
+      }
+
+      async function handleWakeTest() {
+        setStatusMsg('正在戳她冒泡…')
+        try {
+          await apiFetch(`/session/${encodeURIComponent(pet.sessionId)}/wakeup/trigger`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          })
+          setStatusMsg('已唤起，稍等她开口…')
+          setTimeout(() => onRefresh(), 2500)
+        } catch (err) {
+          setStatusMsg(`失败：${err.message}`)
+        }
+      }
+
+      const bubbleText =
+        (freshAlert && pet.latestReply && pet.latestReply.text) ||
+        pet.innerThought ||
+        (pet.latestReply && pet.latestReply.text) ||
+        pet.activity ||
+        ''
+      const shortBubble = bubbleText.length > 34 ? bubbleText.slice(0, 34) + '…' : bubbleText
+      const popoverOnLeft = typeof window !== 'undefined' && pos.x > window.innerWidth * 0.52
+      const size = pet.size || 74
+
+      return h(
+        'div',
+        {
+          style: {
+            position: 'fixed',
+            left: `${pos.x}px`,
+            top: `${pos.y}px`,
+            pointerEvents: 'auto',
+            userSelect: 'none',
+            zIndex: open ? 45 : 41,
+          },
+        },
+        // Speech bubble preview when popover is closed
+        !open && shortBubble
+          ? h(
+              'div',
+              {
+                onClick: () => { setOpen(true); setFreshAlert(false) },
+                style: {
+                  position: 'absolute',
+                  bottom: `${size + 8}px`,
+                  right: popoverOnLeft ? '0px' : 'auto',
+                  left: popoverOnLeft ? 'auto' : '0px',
+                  maxWidth: '200px',
+                  padding: '6px 9px',
+                  borderRadius: '11px',
+                  fontSize: '11px',
+                  lineHeight: 1.4,
+                  background: freshAlert ? 'rgba(217, 79, 122, 0.94)' : 'rgba(28, 24, 42, 0.88)',
+                  color: '#fff',
+                  boxShadow: '0 6px 18px rgba(0,0,0,0.22)',
+                  cursor: 'pointer',
+                  whiteSpace: 'normal',
+                  wordBreak: 'break-word',
+                },
+              },
+              shortBubble,
+            )
+          : null,
+
+        // Quick-chat direct session popover
+        open
+          ? h(
+              'div',
+              {
+                style: {
+                  position: 'absolute',
+                  bottom: `${size + 10}px`,
+                  right: popoverOnLeft ? '0px' : 'auto',
+                  left: popoverOnLeft ? 'auto' : '0px',
+                  width: '280px',
+                  borderRadius: '12px',
+                  border: '1px solid rgba(128,128,128,0.28)',
+                  background: 'var(--dsh-surface-elevated, #ffffff)',
+                  color: 'var(--dsh-text-primary, #1f1b2e)',
+                  boxShadow: '0 12px 32px rgba(0,0,0,0.22)',
+                  padding: '10px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '7px',
+                  fontSize: '12px',
+                  userSelect: 'text',
+                },
+              },
+              h(
+                'div',
+                { style: styles.row },
+                h(
+                  'div',
+                  { style: { fontWeight: 700, display: 'flex', alignItems: 'center', gap: '5px' } },
+                  h('span', null, pet.emoji || '🌙'),
+                  h('span', null, pet.name),
+                  h('span', { style: styles.pill('rgba(217,79,122,0.14)', '#d94f7a') }, pet.mood || '在线'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...styles.btn(false), padding: '1px 6px' },
+                    onClick: () => setOpen(false),
+                  },
+                  '×',
+                ),
+              ),
+              pet.lifeSlot
+                ? h(
+                    'div',
+                    { style: { ...styles.muted, fontSize: '10.5px' } },
+                    `${pet.lifeSlot.icon || ''} ${pet.lifeSlot.label} · ${pet.activity || ''}`,
+                  )
+                : null,
+              h(
+                'div',
+                {
+                  style: {
+                    padding: '7px 8px',
+                    borderRadius: '8px',
+                    background: 'rgba(128,128,128,0.08)',
+                    maxHeight: '130px',
+                    overflowY: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    fontSize: '11.5px',
+                    lineHeight: 1.45,
+                  },
+                },
+                (pet.latestReply && pet.latestReply.text) || `「${pet.innerThought || '在等你开口呢…'}」`,
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', gap: '5px' } },
+                h('input', {
+                  style: styles.input,
+                  placeholder: `直接发给${pet.name}的专属会话…`,
+                  value: draft,
+                  onChange: (e) => setDraft(e.target.value),
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      handleSendDirect()
+                    }
+                  },
+                }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: sending || !draft.trim(),
+                    style: styles.btn(true),
+                    onClick: handleSendDirect,
+                  },
+                  '发',
+                ),
+              ),
+              h(
+                'div',
+                { style: { ...styles.row, fontSize: '10.5px' } },
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: '5px' } },
+                  h(
+                    'button',
+                    { type: 'button', style: { ...styles.btn(false), padding: '2px 7px', fontSize: '10.5px' }, onClick: handleWakeTest },
+                    '冒泡测试',
+                  ),
+                  h(
+                    'button',
+                    { type: 'button', style: { ...styles.btn(false), padding: '2px 7px', fontSize: '10.5px' }, onClick: handleHidePet },
+                    '暂时收起',
+                  ),
+                ),
+                h('span', { style: styles.muted }, '直连会话'),
+              ),
+              statusMsg ? h('div', { style: { ...styles.muted, color: '#7c5cbf', fontSize: '10.5px' } }, statusMsg) : null,
+            )
+          : null,
+
+        // Draggable Floating Pet Avatar
+        h(
+          'div',
+          {
+            onPointerDown,
+            onPointerMove,
+            onPointerUp,
+            title: `${pet.name}（拖动移动，点击直接向她的专属会话发消息）`,
+            style: {
+              width: `${size}px`,
+              height: `${size}px`,
+              borderRadius: '50%',
+              border: freshAlert ? '2.5px solid #d94f7a' : '2px solid rgba(107, 75, 138, 0.55)',
+              background: 'linear-gradient(135deg, rgba(59,47,99,0.92), rgba(107,75,138,0.92))',
+              boxShadow: freshAlert
+                ? '0 0 0 4px rgba(217, 79, 122, 0.28), 0 8px 20px rgba(0,0,0,0.28)'
+                : '0 8px 20px rgba(0,0,0,0.24)',
+              cursor: 'grab',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              overflow: 'hidden',
+              position: 'relative',
+            },
+          },
+          pet.avatarUrl
+            ? h('img', {
+                src: pet.avatarUrl,
+                alt: pet.name,
+                draggable: false,
+                style: { width: '100%', height: '100%', objectFit: 'cover', pointerEvents: 'none' },
+              })
+            : h('span', { style: { fontSize: `${Math.round(size * 0.48)}px`, lineHeight: 1 } }, pet.emoji || '🌙'),
+          h(
+            'div',
+            {
+              style: {
+                position: 'absolute',
+                bottom: '2px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                background: 'rgba(20, 16, 32, 0.78)',
+                color: '#fff',
+                fontSize: '9.5px',
+                fontWeight: 600,
+                padding: '0px 6px',
+                borderRadius: '999px',
+                whiteSpace: 'nowrap',
+              },
+            },
+            pet.name,
+          ),
+        ),
+      )
+    }
+
+    function MultiPetOverlay() {
+      const [pets, setPets] = useState([])
+
+      const loadPets = useCallback(async () => {
+        try {
+          const data = await apiFetch('/pets')
+          setPets(Array.isArray(data.pets) ? data.pets : [])
+        } catch {}
+      }, [])
+
+      useEffect(() => {
+        loadPets()
+        const timer = setInterval(loadPets, 4500)
+        return () => clearInterval(timer)
+      }, [loadPets])
+
+      const visiblePets = pets.filter((p) => p && p.visible)
+      if (visiblePets.length === 0) return null
+
+      return h(
+        'div',
+        {
+          style: {
+            position: 'fixed',
+            inset: 0,
+            pointerEvents: 'none',
+            zIndex: 40,
+          },
+        },
+        visiblePets.map((pet, idx) => h(PetBubbleCard, { key: pet.id, pet, index: idx, onRefresh: loadPets })),
+      )
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -993,6 +1467,16 @@ window.__ModuleLoader__.load({
               label: () => '角色与记忆',
             },
             CompanionPanelSection,
+          ),
+        )
+        ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register(
+            {
+              name: 'shell.overlay',
+              id: 'companion-multi-pet-overlay',
+              order: 20,
+            },
+            MultiPetOverlay,
           ),
         )
       },
