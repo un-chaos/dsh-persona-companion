@@ -23,9 +23,6 @@ import {
   updatePersonaState,
   updateRoutineSlot,
   updateWakeupConfig,
-  upsertPetBinding,
-  removePetBinding,
-  loadPetsRegistry,
 } from '../src/store.js'
 import { archiveAndConsolidateSession } from '../src/archiver.js'
 import {
@@ -263,7 +260,7 @@ test('proactive wake-up guardrails: quiet hours, daily beats, idle threshold, an
   }
 })
 
-test('autonomous routine editing (companion_update_routine) and multi-pet session binding', () => {
+test('autonomous routine editing (companion_update_routine)', () => {
   const ws = makeTempWorkspace()
   try {
     ensureWorkspaceCompanion(ws, 'linxi')
@@ -275,22 +272,6 @@ test('autonomous routine editing (companion_update_routine) and multi-pet sessio
     assert.equal(slot.id, 'afternoon')
     assert.match(slot.activity, /分享给阿虚/)
     assert.equal(routine.slots.find((s) => s.id === 'afternoon').energy, 5)
-
-    // Multi-pet registry isolated in temp DSH_HOME
-    const prevHome = process.env.DSH_HOME
-    process.env.DSH_HOME = ws
-    try {
-      const p1 = upsertPetBinding({ sessionId: 'session-a1', cwd: ws, personaId: 'linxi', visible: true })
-      const p2 = upsertPetBinding({ sessionId: 'session-b2', cwd: ws, personaId: 'jinglan', visible: true })
-      assert.equal(loadPetsRegistry().length, 2)
-      assert.equal(p1.sessionId, 'session-a1')
-      assert.equal(p2.personaId, 'jinglan')
-      assert.equal(removePetBinding(p1.id), true)
-      assert.equal(loadPetsRegistry().length, 1)
-    } finally {
-      if (prevHome === undefined) delete process.env.DSH_HOME
-      else process.env.DSH_HOME = prevHome
-    }
   } finally {
     fs.rmSync(ws, { recursive: true, force: true })
   }

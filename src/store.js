@@ -38,10 +38,6 @@ export function getBindingsFile() {
   return path.join(getPluginHomeDir(), 'bindings.json')
 }
 
-export function getPetsFile() {
-  return path.join(getPluginHomeDir(), 'pets.json')
-}
-
 /** Sanitize persona IDs to safe filesystem slugs. */
 export function sanitizePersonaId(raw) {
   const cleaned = String(raw || '')
@@ -585,84 +581,6 @@ export function updateRoutineSlot(workspaceCwd, personaId, patch) {
 
   const saved = saveRoutine(workspaceCwd, personaId, { slots })
   return { routine: saved, slot: updatedSlot }
-}
-
-/** Multi-pet registry: each floating pet binds directly to one real companion sessionId. */
-export function loadPetsRegistry() {
-  const data = readJsonSafe(getPetsFile(), { pets: [] })
-  return Array.isArray(data?.pets) ? data.pets : []
-}
-
-export function savePetsRegistry(pets) {
-  writeFileAtomicSync(getPetsFile(), JSON.stringify({ pets }, null, 2) + '\n')
-  return pets
-}
-
-export function upsertPetBinding(petInput) {
-  const pets = loadPetsRegistry()
-  const sessionId = String(petInput?.sessionId || '').trim()
-  if (!sessionId) throw new Error('sessionId is required to bind a pet')
-  const id = petInput.id ? String(petInput.id) : `pet-${sanitizePersonaId(petInput.personaId || sessionId.slice(0, 12))}-${sessionId.slice(-6)}`
-  const idx = pets.findIndex((p) => p.id === id || p.sessionId === sessionId)
-  const prev = idx >= 0 ? pets[idx] : {}
-  const personaId = sanitizePersonaId(petInput.personaId || prev.personaId || DEFAULT_PERSONA_ID)
-  const defaultHue = personaId === 'linxi' ? 38 : 0
-  const next = {
-    id: prev.id || id,
-    sessionId,
-    cwd: petInput.cwd || prev.cwd || '',
-    personaId,
-    visible: petInput.visible !== undefined ? Boolean(petInput.visible) : prev.visible !== false,
-    size: petInput.size !== undefined ? Math.min(280, Math.max(96, Math.round(Number(petInput.size) || 168))) : prev.size || 168,
-    hueRotate: petInput.hueRotate !== undefined ? Math.round(Number(petInput.hueRotate) || 0) : (prev.hueRotate ?? defaultHue),
-    skinMode: petInput.skinMode || prev.skinMode || 'webm',
-    x: petInput.x !== undefined ? petInput.x : (prev.x ?? null),
-    y: petInput.y !== undefined ? petInput.y : (prev.y ?? null),
-    updatedAt: new Date().toISOString(),
-  }
-  if (idx >= 0) pets[idx] = next
-  else pets.push(next)
-  savePetsRegistry(pets)
-  return next
-}
-
-export function removePetBinding(petIdOrSessionId) {
-  const pets = loadPetsRegistry()
-  const next = pets.filter((p) => p.id !== petIdOrSessionId && p.sessionId !== petIdOrSessionId)
-  if (next.length === pets.length) return false
-  savePetsRegistry(next)
-  return true
-}
-
-const AVATAR_EXTS = ['.png', '.gif', '.webp', '.jpg', '.jpeg']
-
-export function findPersonaAvatarFile(workspaceCwd, personaId) {
-  const dir = getPersonaDir(workspaceCwd, personaId)
-  for (const ext of AVATAR_EXTS) {
-    const candidate = path.join(dir, `avatar${ext}`)
-    if (fs.existsSync(candidate)) return candidate
-  }
-  return null
-}
-
-export function savePersonaAvatarDataUrl(workspaceCwd, personaId, dataUrl) {
-  const m = String(dataUrl || '').match(/^data:image\/(png|gif|webp|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/)
-  if (!m) throw new Error('仅支持 PNG / GIF / WebP / JPG 图片')
-  const ext = m[1] === 'jpeg' ? '.jpg' : `.${m[1]}`
-  const buf = Buffer.from(m[2], 'base64')
-  if (buf.length > 4 * 1024 * 1024) throw new Error('图片过大（上限 4 MB）')
-  const dir = getPersonaDir(workspaceCwd, personaId)
-  fs.mkdirSync(dir, { recursive: true })
-  // Remove older avatar.* with different extension
-  for (const oldExt of AVATAR_EXTS) {
-    const oldPath = path.join(dir, `avatar${oldExt}`)
-    if (oldExt !== ext && fs.existsSync(oldPath)) {
-      try { fs.unlinkSync(oldPath) } catch {}
-    }
-  }
-  const target = path.join(dir, `avatar${ext}`)
-  fs.writeFileSync(target, buf)
-  return target
 }
 
 export function readWakeupConfig(workspaceCwd, personaId) {
