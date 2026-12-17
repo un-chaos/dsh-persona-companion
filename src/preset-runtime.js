@@ -10,12 +10,17 @@ import {
   listPersonas,
   readArchive,
   readFullPersonaBundle,
+  readWakeupConfig,
   recallMemories,
+  recordUserInteraction,
+  recordWakeupFired,
   sanitizePersonaId,
   setSessionBinding,
   updatePersonaState,
+  updateWakeupConfig,
 } from './store.js'
 import { archiveAndConsolidateSession } from './archiver.js'
+import { buildProactiveWakeupPrompt, resolveCurrentLifeSlot } from './lifecycle.js'
 
 export const name = 'dsh-persona-companion/preset'
 export const inject = ['systemPrompt', 'tools', 'commands']
@@ -256,13 +261,85 @@ export function apply(ctx) {
     },
   })
 
-  // 4. Keep session binding refreshed on every step (waterfall event: MUST return next()!)
+  // 4. Keep session binding refreshed & reset unanswered proactive count on real human messages
   if (typeof ctx.on === 'function') {
     ctx.on('agent/pre-step', (payload, next) => {
-      if (payload?.session) resolveActive(payload.session)
+      if (payload?.session) {
+        const { cwd, personaId } = resolveActive(payload.session)
+        try {
+          const evs = typeof payload.session.events === 'function' ? Array.from(payload.session.events()) : []
+          for (let i = evs.length - 1; i >= Math.max(0, evs.length - 6); i--) {
+            const ev = evs[i]
+            if (ev?.type === 'user/message') {
+              if (ev.data?.source?.kind === 'user') {
+                recordUserInteraction(cwd, personaId)
+              }
+              break
+            }
+          }
+        } catch {}
+      }
       return typeof next === 'function' ? next() : { kind: 'continue' }
     })
   }
+
+  // 5. Agent-scoped `/wakeup` slash command: control proactive wake-up & inspect life cycle
+  ctx.commands.register({
+    name: 'wakeup',
+    description: '控制角色自动唤起与查看当前生活周期（用法：/wakeup [on | off | now | status]）',
+    input: { hint: '[on | off | now | status]' },
+    handler: async ({ agent, rawInput }) => {
+      const { cwd, personaId } = resolveActive(agent?.session)
+      const arg = String(rawInput || '').trim().toLowerCase()
+      const bundle = readFullPersonaBundle(cwd, personaId)
+      const slot = resolveCurrentLifeSlot(bundle.routine)
+
+      if (arg === 'on') {
+        const cfg = updateWakeupConfig(cwd, personaId, { enabled: true })
+        return {
+          kind: 'success',
+          text: `已开启「${bundle.persona.meta.name}」的自动唤起（免打扰 ${cfg.quietStart}-${cfg.quietEnd}，闲置 ${cfg.idleMinutes} 分钟后试探，连续最多 ${cfg.maxUnanswered} 次防刷屏）。`,
+        }
+      }
+      if (arg === 'off') {
+        updateWakeupConfig(cwd, personaId, { enabled: false })
+        return { kind: 'success', text: `已关闭「${bundle.persona.meta.name}」的自动唤起。` }
+      }
+      if (arg === 'now') {
+        const schedule = ctx.get?.('schedule') || ctx.schedule
+        if (!schedule || typeof schedule.create !== 'function' || !agent?.session?.id) {
+          return { kind: 'error', text: '当前环境未挂载 DSH 定时调度服务（ctx.schedule），无法投递主动唤起。' }
+        }
+        const prompt = buildProactiveWakeupPrompt({
+          personaName: bundle.persona.meta.name,
+          lifeSlot: slot,
+          wakeup: bundle.wakeup,
+          kind: 'manual-test',
+        })
+        await schedule.create(
+          {
+            title: `${bundle.persona.meta.name} · 主动冒泡`,
+            prompt,
+            timing: { kind: 'after', afterSeconds: 1 },
+            target: { kind: 'session', sessionId: agent.session.id },
+          },
+          agent.session.id,
+        )
+        recordWakeupFired(cwd, personaId, { countAsUnanswered: false })
+        return { kind: 'success', text: `已向 DSH 调度器投递一次主动唤起，约 1 秒后「${bundle.persona.meta.name}」会主动来找你！` }
+      }
+
+      const cfg = readWakeupConfig(cwd, personaId)
+      return {
+        kind: 'success',
+        text:
+          `当前生活周期：${slot.icon} ${slot.label}（${slot.start}-${slot.end} · 精力 ${slot.energy}/5）\n` +
+          `此刻作息：${slot.activity}\n` +
+          `自动唤起：${cfg.enabled ? '已开启' : '已关闭'} | 免打扰：${cfg.quietStart}-${cfg.quietEnd} | 闲置阈值：${cfg.idleMinutes} 分钟 | 连续未回：${cfg.unansweredCount}/${cfg.maxUnanswered}\n` +
+          `用法：/wakeup on | /wakeup off | /wakeup now`,
+      }
+    },
+  })
 
   // Expose helper on agent scope for `/persona` switching
   ctx.commands.register({

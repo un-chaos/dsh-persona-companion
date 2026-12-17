@@ -6,17 +6,27 @@ import {
   ensureWorkspaceCompanion,
   getSessionBinding,
   listPersonas,
+  loadBindings,
   readArchive,
   readFullPersonaBundle,
+  readWakeupConfig,
+  recordWakeupFired,
   sanitizePersonaId,
   saveCoreMemory,
   savePersonaMarkdown,
   saveRelationship,
+  saveRoutine,
   setSessionBinding,
   updateEpisode,
   updatePersonaState,
+  updateWakeupConfig,
 } from './store.js'
 import { archiveAndConsolidateSession } from './archiver.js'
+import {
+  buildProactiveWakeupPrompt,
+  evaluateWakeupEligibility,
+  resolveCurrentLifeSlot,
+} from './lifecycle.js'
 
 export const name = 'dsh-persona-companion'
 
@@ -121,6 +131,73 @@ export function apply(root) {
     })
   })
 
+  // Zero-token 60s Host Heartbeat: checks companion sessions with proactive wake-up enabled
+  // and delegates actual message delivery to DSH's official `ctx.schedule` service.
+  root.inject?.(['schedule'], (ctx) => {
+    let runningTick = false
+
+    async function runHeartbeatTick() {
+      if (runningTick) return
+      runningTick = true
+      try {
+        const bindings = loadBindings()
+        const now = new Date()
+        for (const [sessionId, binding] of Object.entries(bindings)) {
+          if (!binding || binding.mode !== 'companion' || !binding.cwd || !binding.personaId) continue
+          let wakeup
+          try {
+            wakeup = readWakeupConfig(binding.cwd, binding.personaId)
+          } catch {
+            continue
+          }
+          const decision = evaluateWakeupEligibility(wakeup, now)
+          if (!decision.shouldWake) continue
+
+          const bundle = readFullPersonaBundle(binding.cwd, binding.personaId)
+          const lifeSlot = resolveCurrentLifeSlot(bundle.routine, now)
+          const prompt = buildProactiveWakeupPrompt({
+            personaName: bundle.persona.meta.name,
+            lifeSlot,
+            wakeup,
+            kind: decision.kind,
+            beat: decision.beat,
+          })
+
+          // Record before scheduling so a rapid re-tick never double-fires
+          recordWakeupFired(
+            binding.cwd,
+            binding.personaId,
+            { beatId: decision.beat?.id || null, countAsUnanswered: true },
+            now,
+          )
+          try {
+            await ctx.schedule.create(
+              {
+                title: `${bundle.persona.meta.name} · ${decision.beat?.label || '主动冒泡'}`,
+                prompt,
+                timing: { kind: 'after', afterSeconds: 1 },
+                target: { kind: 'session', sessionId },
+              },
+              sessionId,
+            )
+          } catch {
+            // Session might have been deleted or archived; ignore silently
+          }
+        }
+      } finally {
+        runningTick = false
+      }
+    }
+
+    const timer = setInterval(() => {
+      void runHeartbeatTick()
+    }, 60_000)
+
+    ctx.effect(() => () => {
+      clearInterval(timer)
+    })
+  })
+
   // Register HTTP endpoints on DSH's built-in webServer (forwarded automatically on Desktop `dsh-app://app/`!)
   root.inject?.(['webServer'], (ctx) => {
     const unregister = ctx.webServer.register({
@@ -202,6 +279,47 @@ export function apply(root) {
           if (sub === 'relationship' && method === 'POST') {
             const body = await readRequestBody(req)
             saveRelationship(cwd, personaId, body.content ?? '')
+            return sendJson(res, 200, { ok: true, bundle: readFullPersonaBundle(cwd, personaId) })
+          }
+
+          // POST /session/:sessionId/routine -> save Life Cycle routine.json
+          if (sub === 'routine' && method === 'POST') {
+            const body = await readRequestBody(req)
+            const routine = saveRoutine(cwd, personaId, body)
+            return sendJson(res, 200, { ok: true, routine, bundle: readFullPersonaBundle(cwd, personaId) })
+          }
+
+          // POST /session/:sessionId/wakeup -> update proactive wake-up settings
+          if (sub === 'wakeup' && method === 'POST') {
+            const body = await readRequestBody(req)
+            const wakeup = updateWakeupConfig(cwd, personaId, body)
+            return sendJson(res, 200, { ok: true, wakeup, bundle: readFullPersonaBundle(cwd, personaId) })
+          }
+
+          // POST /session/:sessionId/wakeup/trigger -> trigger one immediate proactive wake-up via DSH schedule
+          if (sub === 'wakeup/trigger' && method === 'POST') {
+            const schedule = root.get?.('schedule') || ctx.get?.('schedule') || root.schedule || ctx.schedule
+            if (!schedule || typeof schedule.create !== 'function') {
+              return sendJson(res, 503, { error: 'DSH 定时调度服务（schedule）当前不可用' })
+            }
+            const bundle = readFullPersonaBundle(cwd, personaId)
+            const lifeSlot = resolveCurrentLifeSlot(bundle.routine)
+            const prompt = buildProactiveWakeupPrompt({
+              personaName: bundle.persona.meta.name,
+              lifeSlot,
+              wakeup: bundle.wakeup,
+              kind: 'manual-test',
+            })
+            await schedule.create(
+              {
+                title: `${bundle.persona.meta.name} · 主动冒泡`,
+                prompt,
+                timing: { kind: 'after', afterSeconds: 1 },
+                target: { kind: 'session', sessionId },
+              },
+              sessionId,
+            )
+            recordWakeupFired(cwd, personaId, { countAsUnanswered: false })
             return sendJson(res, 200, { ok: true, bundle: readFullPersonaBundle(cwd, personaId) })
           }
 

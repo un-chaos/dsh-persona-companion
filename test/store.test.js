@@ -15,11 +15,22 @@ import {
   listPersonas,
   readArchive,
   readFullPersonaBundle,
+  readWakeupConfig,
   recallMemories,
+  recordUserInteraction,
+  recordWakeupFired,
   updateEpisode,
   updatePersonaState,
+  updateWakeupConfig,
 } from '../src/store.js'
 import { archiveAndConsolidateSession } from '../src/archiver.js'
+import {
+  DEFAULT_ROUTINE,
+  blendStateWithLifeCycle,
+  evaluateWakeupEligibility,
+  isInQuietHours,
+  resolveCurrentLifeSlot,
+} from '../src/lifecycle.js'
 
 function makeTempWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-persona-test-'))
@@ -162,6 +173,87 @@ test('incremental archival exports verbatim L3 Markdown, skips internal messages
     // Promoted memory now appears in L1 core.md
     const bundle = readFullPersonaBundle(ws, 'linxi')
     assert.match(bundle.coreMemory, /他讨厌吃香菜/)
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('circadian Life Cycle slots, state blending, and system prompt injection', () => {
+  const ws = makeTempWorkspace()
+  try {
+    const deepNight = new Date(2026, 11, 16, 3, 15)
+    assert.equal(resolveCurrentLifeSlot(DEFAULT_ROUTINE, deepNight).id, 'deep-night')
+    const evening = new Date(2026, 11, 16, 20, 0)
+    assert.equal(resolveCurrentLifeSlot(DEFAULT_ROUTINE, evening).id, 'evening')
+    assert.equal(resolveCurrentLifeSlot(DEFAULT_ROUTINE, evening).energy, 5)
+
+    // Stale manual state smoothly drifts into Life Cycle routine
+    const staleBlended = blendStateWithLifeCycle(
+      { mood: '旧心情', activity: '旧活动', elapsedMinutes: 180 },
+      DEFAULT_ROUTINE,
+      evening,
+    )
+    assert.equal(staleBlended.stateSource, 'life-cycle')
+    assert.equal(staleBlended.effectiveMood, '精神最好 · 有点黏人')
+
+    // Fresh manual state (< 90m) stays preserved
+    const freshBlended = blendStateWithLifeCycle(
+      { mood: '刚刚开心', activity: '刚聊完', elapsedMinutes: 10 },
+      DEFAULT_ROUTINE,
+      evening,
+    )
+    assert.equal(freshBlended.stateSource, 'recent-chat')
+    assert.equal(freshBlended.effectiveMood, '刚刚开心')
+
+    const prompt = buildCompanionSystemPrompt(ws, 'linxi')
+    assert.match(prompt, /当前生活时段/)
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('proactive wake-up guardrails: quiet hours, daily beats, idle threshold, anti-spam & reply reset', () => {
+  const ws = makeTempWorkspace()
+  try {
+    // Quiet hours wrap across midnight
+    assert.equal(isInQuietHours('00:30', '08:30', new Date(2026, 11, 16, 2, 0)), true)
+    assert.equal(isInQuietHours('00:30', '08:30', new Date(2026, 11, 16, 10, 0)), false)
+
+    // Disabled by default
+    const d0 = evaluateWakeupEligibility({ enabled: false }, new Date(2026, 11, 16, 10, 0))
+    assert.equal(d0.shouldWake, false)
+    assert.equal(d0.reason, 'disabled')
+
+    // Daily beat fires within 20-minute window when user wasn't active just now
+    const morningTime = new Date(2026, 11, 16, 9, 5)
+    const d1 = evaluateWakeupEligibility(
+      {
+        enabled: true,
+        quietStart: '00:30',
+        quietEnd: '08:30',
+        maxUnanswered: 2,
+        lastUserMessageAt: new Date(2026, 11, 15, 22, 0).toISOString(),
+        dailyBeats: [{ id: 'morning', label: '早安问候', time: '09:00', enabled: true }],
+      },
+      morningTime,
+    )
+    assert.equal(d1.shouldWake, true)
+    assert.equal(d1.kind, 'daily-beat')
+    assert.equal(d1.beat.id, 'morning')
+
+    // Anti-spam guard stops after maxUnanswered reached, and resets when user replies
+    updateWakeupConfig(ws, 'linxi', { enabled: true, maxUnanswered: 2, idleMinutes: 120 })
+    recordWakeupFired(ws, 'linxi', { beatId: 'morning', countAsUnanswered: true }, morningTime)
+    recordWakeupFired(ws, 'linxi', { countAsUnanswered: true }, new Date(2026, 11, 16, 14, 0))
+    const cfgAfter2 = readWakeupConfig(ws, 'linxi')
+    assert.equal(cfgAfter2.unansweredCount, 2)
+
+    const blocked = evaluateWakeupEligibility(cfgAfter2, new Date(2026, 11, 16, 20, 0))
+    assert.equal(blocked.shouldWake, false)
+    assert.equal(blocked.reason, 'max-unanswered-reached')
+
+    recordUserInteraction(ws, 'linxi', new Date(2026, 11, 16, 20, 5))
+    assert.equal(readWakeupConfig(ws, 'linxi').unansweredCount, 0)
   } finally {
     fs.rmSync(ws, { recursive: true, force: true })
   }

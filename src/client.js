@@ -83,8 +83,8 @@ window.__ModuleLoader__.load({
       },
       tabs: {
         display: 'grid',
-        gridTemplateColumns: 'repeat(4, 1fr)',
-        gap: '4px',
+        gridTemplateColumns: 'repeat(5, 1fr)',
+        gap: '3px',
         padding: '3px',
         borderRadius: '8px',
         background: 'rgba(128,128,128,0.1)',
@@ -206,7 +206,9 @@ window.__ModuleLoader__.load({
 
       if (!active || !bundle) return null
 
-      const { persona, state, relationship, coreMemory, episodes, archives, personas } = bundle
+      const { persona, state, routine, wakeup, relationship, coreMemory, episodes, archives, personas } = bundle
+      const lifeSlot = state.lifeSlot || {}
+      const wakeupCfg = wakeup || {}
 
       async function handleSwitchPersona(nextId) {
         if (!nextId) return
@@ -298,6 +300,27 @@ window.__ModuleLoader__.load({
           setNotice(msg)
         } catch (err) {
           setNotice(`归档压缩失败：${err.message}`)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function handleUpdateWakeup(patch, msg) {
+        await handleSave('wakeup', patch, msg || '自动唤起设置已保存')
+      }
+
+      async function handleTriggerWakeupNow() {
+        setBusy(true)
+        setNotice('正在投递主动唤起…')
+        try {
+          const res = await apiFetch(`/session/${encodeURIComponent(sessionId)}/wakeup/trigger`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          })
+          if (res.bundle) setBundle(res.bundle)
+          setNotice('已触发！约 1 秒后她会主动在聊天窗冒泡找你')
+        } catch (err) {
+          setNotice(`唤起失败：${err.message}`)
         } finally {
           setBusy(false)
         }
@@ -412,7 +435,8 @@ window.__ModuleLoader__.load({
           { style: styles.tabs },
           [
             ['status', '状态'],
-            ['persona', '人设卡'],
+            ['lifecycle', '作息'],
+            ['persona', '人设'],
             ['memory', `记忆(${(episodes || []).length})`],
             ['archive', `归档(${(archives || []).length})`],
           ].map(([key, label]) =>
@@ -440,10 +464,17 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { style: styles.row },
-                  h('span', { style: styles.pill('rgba(217,79,122,0.14)', '#d94f7a') }, state.mood || '平静'),
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
+                    h('span', { style: styles.pill('rgba(217,79,122,0.14)', '#d94f7a') }, state.effectiveMood || state.mood || '平静'),
+                    lifeSlot.label
+                      ? h('span', { style: styles.pill('rgba(107,75,138,0.14)', '#7c5cbf') }, `${lifeSlot.icon || ''} ${lifeSlot.label} · 精力${lifeSlot.energy || 3}/5`)
+                      : null,
+                  ),
                   h('span', { style: { fontSize: '10px', letterSpacing: '1px', color: '#d94f7a' } }, intensityDots),
                 ),
-                h('div', { style: { marginTop: '7px' } }, h('strong', null, '此刻：'), state.activity || '安静待机'),
+                h('div', { style: { marginTop: '7px' } }, h('strong', null, '此刻：'), state.effectiveActivity || state.activity || '安静待机'),
                 state.reason ? h('div', { style: { ...styles.muted, marginTop: '4px' } }, `起因：${state.reason}`) : null,
                 state.innerThought
                   ? h(
@@ -504,6 +535,170 @@ window.__ModuleLoader__.load({
                       ),
                     )
                   : h('div', { style: { marginTop: '6px', fontSize: '11.5px' } }, renderSimpleLines(relationship)),
+              ),
+            )
+          : null,
+
+        tab === 'lifecycle'
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              // Proactive Wake-Up Control Card
+              h(
+                'div',
+                { style: styles.card },
+                h(
+                  'div',
+                  { style: styles.row },
+                  h('strong', null, '自动唤起（主动来找你）'),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      disabled: busy,
+                      style: styles.btn(Boolean(wakeupCfg.enabled)),
+                      onClick: () =>
+                        handleUpdateWakeup(
+                          { enabled: !wakeupCfg.enabled },
+                          wakeupCfg.enabled ? '已关闭自动唤起' : '已开启自动唤起（每分钟零耗检视）',
+                        ),
+                    },
+                    wakeupCfg.enabled ? '已开启' : '未开启',
+                  ),
+                ),
+                h(
+                  'div',
+                  { style: { ...styles.muted, marginTop: '5px', fontSize: '10.5px' } },
+                  `免打扰 ${wakeupCfg.quietStart || '00:30'}-${wakeupCfg.quietEnd || '08:30'} · 闲置 ${wakeupCfg.idleMinutes || 180} 分钟试探 · 连续未回 ${wakeupCfg.unansweredCount || 0}/${wakeupCfg.maxUnanswered || 2}`,
+                ),
+                h(
+                  'div',
+                  { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginTop: '8px' } },
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10.5px' } },
+                    '免打扰开始',
+                    h('input', {
+                      style: styles.input,
+                      defaultValue: wakeupCfg.quietStart || '00:30',
+                      onBlur: (e) => {
+                        if (e.target.value !== wakeupCfg.quietStart) handleUpdateWakeup({ quietStart: e.target.value })
+                      },
+                    }),
+                  ),
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10.5px' } },
+                    '免打扰结束',
+                    h('input', {
+                      style: styles.input,
+                      defaultValue: wakeupCfg.quietEnd || '08:30',
+                      onBlur: (e) => {
+                        if (e.target.value !== wakeupCfg.quietEnd) handleUpdateWakeup({ quietEnd: e.target.value })
+                      },
+                    }),
+                  ),
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10.5px' } },
+                    '闲置触发(分钟)',
+                    h('input', {
+                      type: 'number',
+                      min: 30,
+                      style: styles.input,
+                      defaultValue: wakeupCfg.idleMinutes || 180,
+                      onBlur: (e) => {
+                        const v = Number(e.target.value)
+                        if (v >= 30 && v !== wakeupCfg.idleMinutes) handleUpdateWakeup({ idleMinutes: v })
+                      },
+                    }),
+                  ),
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10.5px' } },
+                    '防刷屏上限(次)',
+                    h('input', {
+                      type: 'number',
+                      min: 1,
+                      max: 5,
+                      style: styles.input,
+                      defaultValue: wakeupCfg.maxUnanswered || 2,
+                      onBlur: (e) => {
+                        const v = Number(e.target.value)
+                        if (v >= 1 && v <= 5 && v !== wakeupCfg.maxUnanswered) handleUpdateWakeup({ maxUnanswered: v })
+                      },
+                    }),
+                  ),
+                ),
+                h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' } },
+                  h('div', { style: { fontSize: '10.5px', fontWeight: 600, opacity: 0.85 } }, '每日作息节律问候'),
+                  (wakeupCfg.dailyBeats || []).map((beat) =>
+                    h(
+                      'div',
+                      { key: beat.id, style: { ...styles.row, fontSize: '11px' } },
+                      h('span', null, `${beat.label}（${beat.time}）`),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: busy,
+                          style: { ...styles.btn(Boolean(beat.enabled)), padding: '2px 7px', fontSize: '10px' },
+                          onClick: () => {
+                            const nextBeats = (wakeupCfg.dailyBeats || []).map((b) =>
+                              b.id === beat.id ? { ...b, enabled: !b.enabled } : b,
+                            )
+                            handleUpdateWakeup({ dailyBeats: nextBeats }, `${beat.label}${beat.enabled ? '已关闭' : '已开启'}`)
+                          },
+                        },
+                        beat.enabled ? '开' : '关',
+                      ),
+                    ),
+                  ),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    style: { ...styles.btn(true), width: '100%', marginTop: '8px' },
+                    onClick: handleTriggerWakeupNow,
+                  },
+                  '立刻主动冒泡测试',
+                ),
+              ),
+              // 7-Slot Circadian Life Cycle Timeline
+              h(
+                'div',
+                { style: styles.card },
+                h('strong', null, '昼夜生活周期（24h）'),
+                h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '7px' } },
+                  ((routine && routine.slots) || []).map((s) => {
+                    const isNow = lifeSlot.id === s.id
+                    return h(
+                      'div',
+                      {
+                        key: s.id,
+                        style: {
+                          padding: '6px 7px',
+                          borderRadius: '7px',
+                          border: isNow ? '1px solid #d94f7a' : '1px solid rgba(128,128,128,0.18)',
+                          background: isNow ? 'rgba(217,79,122,0.08)' : 'transparent',
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: styles.row },
+                        h('span', { style: { fontWeight: isNow ? 700 : 500 } }, `${s.icon || ''} ${s.label}${isNow ? ' · 当前' : ''}`),
+                        h('span', { style: styles.muted }, `${s.start}-${s.end} · ⚡${s.energy}`),
+                      ),
+                      h('div', { style: { ...styles.muted, marginTop: '2px', fontSize: '10.5px' } }, s.activity),
+                    )
+                  }),
+                ),
               ),
             )
           : null,

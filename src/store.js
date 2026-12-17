@@ -10,6 +10,12 @@ import {
   createInitialSharedUser,
   createInitialState,
 } from './default-persona.js'
+import {
+  DEFAULT_ROUTINE,
+  DEFAULT_WAKEUP,
+  blendStateWithLifeCycle,
+  getLocalDateKey,
+} from './lifecycle.js'
 
 export const COMPANION_DIR = '.companion'
 
@@ -170,6 +176,8 @@ export function ensurePersonaFiles(workspaceCwd, personaId, templateMd = null) {
   const relPath = path.join(pDir, 'relationship.md')
   const corePath = path.join(memDir, 'core.md')
   const episodesPath = path.join(memDir, 'episodes.jsonl')
+  const routinePath = path.join(pDir, 'routine.json')
+  const wakeupPath = path.join(pDir, 'wakeup.json')
 
   if (!fs.existsSync(personaPath)) {
     const fallbackMd =
@@ -193,6 +201,12 @@ export function ensurePersonaFiles(workspaceCwd, personaId, templateMd = null) {
   if (!fs.existsSync(episodesPath)) {
     writeFileAtomicSync(episodesPath, '')
   }
+  if (!fs.existsSync(routinePath)) {
+    writeFileAtomicSync(routinePath, JSON.stringify(DEFAULT_ROUTINE, null, 2) + '\n')
+  }
+  if (!fs.existsSync(wakeupPath)) {
+    writeFileAtomicSync(wakeupPath, JSON.stringify(DEFAULT_WAKEUP, null, 2) + '\n')
+  }
 
   return {
     id,
@@ -202,6 +216,8 @@ export function ensurePersonaFiles(workspaceCwd, personaId, templateMd = null) {
     relPath,
     corePath,
     episodesPath,
+    routinePath,
+    wakeupPath,
     archiveDir,
   }
 }
@@ -494,12 +510,108 @@ export function readArchive(workspaceCwd, personaId, filename) {
   return fs.readFileSync(full, 'utf8')
 }
 
+export function readRoutine(workspaceCwd, personaId) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const raw = readJsonSafe(files.routinePath, DEFAULT_ROUTINE)
+  return {
+    ...DEFAULT_ROUTINE,
+    ...(raw || {}),
+    slots: Array.isArray(raw?.slots) && raw.slots.length ? raw.slots : DEFAULT_ROUTINE.slots,
+  }
+}
+
+export function saveRoutine(workspaceCwd, personaId, routinePatch) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const cur = readRoutine(workspaceCwd, personaId)
+  const next = {
+    ...cur,
+    ...(routinePatch || {}),
+    slots: Array.isArray(routinePatch?.slots) && routinePatch.slots.length ? routinePatch.slots : cur.slots,
+  }
+  writeFileAtomicSync(files.routinePath, JSON.stringify(next, null, 2) + '\n')
+  return next
+}
+
+export function readWakeupConfig(workspaceCwd, personaId) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const raw = readJsonSafe(files.wakeupPath, DEFAULT_WAKEUP)
+  return {
+    ...DEFAULT_WAKEUP,
+    ...(raw || {}),
+    dailyBeats: Array.isArray(raw?.dailyBeats) ? raw.dailyBeats : DEFAULT_WAKEUP.dailyBeats,
+    firedBeatsByDate: raw?.firedBeatsByDate && typeof raw.firedBeatsByDate === 'object' ? raw.firedBeatsByDate : {},
+  }
+}
+
+export function updateWakeupConfig(workspaceCwd, personaId, patch) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const cur = readWakeupConfig(workspaceCwd, personaId)
+  const next = {
+    ...cur,
+    ...(patch?.enabled !== undefined ? { enabled: Boolean(patch.enabled) } : {}),
+    ...(patch?.quietStart !== undefined ? { quietStart: String(patch.quietStart).trim() } : {}),
+    ...(patch?.quietEnd !== undefined ? { quietEnd: String(patch.quietEnd).trim() } : {}),
+    ...(patch?.idleMinutes !== undefined ? { idleMinutes: Math.max(30, Math.round(Number(patch.idleMinutes) || 180)) } : {}),
+    ...(patch?.cooldownMinutes !== undefined ? { cooldownMinutes: Math.max(15, Math.round(Number(patch.cooldownMinutes) || 240)) } : {}),
+    ...(patch?.maxUnanswered !== undefined ? { maxUnanswered: Math.min(5, Math.max(1, Math.round(Number(patch.maxUnanswered) || 2))) } : {}),
+    ...(Array.isArray(patch?.dailyBeats) ? { dailyBeats: patch.dailyBeats } : {}),
+  }
+  writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
+  return next
+}
+
+export function recordUserInteraction(workspaceCwd, personaId, now = new Date()) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const cur = readWakeupConfig(workspaceCwd, personaId)
+  const iso = now.toISOString()
+  // Avoid redundant disk writes within 30s if already reset
+  if (cur.unansweredCount === 0 && cur.lastUserMessageAt && now.getTime() - Date.parse(cur.lastUserMessageAt) < 30_000) {
+    return cur
+  }
+  const next = {
+    ...cur,
+    lastUserMessageAt: iso,
+    unansweredCount: 0,
+  }
+  writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
+  return next
+}
+
+export function recordWakeupFired(workspaceCwd, personaId, { beatId = null, countAsUnanswered = true } = {}, now = new Date()) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const cur = readWakeupConfig(workspaceCwd, personaId)
+  const today = getLocalDateKey(now)
+  const firedMap = { ...(cur.firedBeatsByDate || {}) }
+  // Prune date keys older than 7 days
+  for (const k of Object.keys(firedMap)) {
+    if (k !== today && now.getTime() - Date.parse(k) > 7 * 86_400_000) {
+      delete firedMap[k]
+    }
+  }
+  if (beatId) {
+    const arr = Array.isArray(firedMap[today]) ? [...firedMap[today]] : []
+    if (!arr.includes(beatId)) arr.push(beatId)
+    firedMap[today] = arr
+  }
+  const next = {
+    ...cur,
+    lastWakeupAt: now.toISOString(),
+    unansweredCount: countAsUnanswered ? (Number(cur.unansweredCount) || 0) + 1 : Number(cur.unansweredCount) || 0,
+    firedBeatsByDate: firedMap,
+  }
+  writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
+  return next
+}
+
 export function readFullPersonaBundle(workspaceCwd, personaId) {
   const { config, personaId: resolvedId } = ensureWorkspaceCompanion(workspaceCwd, personaId)
   const files = ensurePersonaFiles(workspaceCwd, resolvedId)
   const personaRaw = fs.readFileSync(files.personaPath, 'utf8')
   const persona = parsePersonaMarkdown(personaRaw, resolvedId)
-  const state = computeEffectiveState(readJsonSafe(files.statePath, createInitialState()))
+  const routine = readRoutine(workspaceCwd, resolvedId)
+  const wakeup = readWakeupConfig(workspaceCwd, resolvedId)
+  const rawState = computeEffectiveState(readJsonSafe(files.statePath, createInitialState()))
+  const state = blendStateWithLifeCycle(rawState, routine)
   const relationship = fs.readFileSync(files.relPath, 'utf8')
   const coreMemory = fs.readFileSync(files.corePath, 'utf8')
   const episodes = readEpisodes(workspaceCwd, resolvedId, config)
@@ -513,6 +625,8 @@ export function readFullPersonaBundle(workspaceCwd, personaId) {
     config,
     persona,
     state,
+    routine,
+    wakeup,
     relationship,
     coreMemory,
     episodes,
@@ -582,7 +696,7 @@ export function setSessionBinding(sessionId, binding) {
 /** Assemble the clean, isolated, human-like system prompt for the model. */
 export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
   const bundle = readFullPersonaBundle(workspaceCwd, personaId)
-  const { persona, state, relationship, coreMemory, episodes, sharedUser, config } = bundle
+  const { persona, state, wakeup, relationship, coreMemory, episodes, sharedUser, config } = bundle
 
   // Pick pinned + most recent vivid episodes (respect hotEpisodesLimit)
   const pinnedEps = episodes.filter((e) => e.clarity === 'pinned')
@@ -602,16 +716,25 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
     return `- ${mark}[${day}] ${ep.summary}${ep.emotion ? `（当时情绪：${ep.emotion}）` : ''}${tags}${ref}`
   })
 
+  const lifeSlot = state.lifeSlot || {}
+  const unansweredLine =
+    (wakeup?.unansweredCount || 0) > 0
+      ? `- 主动等待记录：对方回复前你曾主动冒泡过 ${wakeup.unansweredCount} 次，现在他终于回来了（可自然带出一点小傲娇或松口气的语气）。`
+      : null
+
   const parts = [
     persona.body,
     '',
     '---',
-    '## 此刻状态与时间感（仅作内心语境，勿机械复读或暴露字段名）',
-    `- 当前心情：${state.mood}（强度 ${state.effectiveIntensity}/5）`,
+    '## 此刻生活周期与状态（仅作内心语境，勿机械复读或暴露字段名）',
+    `- 当前生活时段：${lifeSlot.icon || ''} ${lifeSlot.label || '日常'}（${lifeSlot.start || ''}-${lifeSlot.end || ''}，精力 ${lifeSlot.energy || 3}/5）`,
+    `- 时段语气基调：${lifeSlot.tone || '自然口语'}`,
+    `- 当前心情：${state.effectiveMood || state.mood}（强度 ${state.effectiveIntensity}/5）`,
     `- 情绪起因：${state.reason}`,
-    `- 此刻在做的事：${state.activity}`,
+    `- 此刻在做的事：${state.effectiveActivity || state.activity}`,
     `- 没说出口的小状态：${state.innerThought}`,
     `- 时间自然推移：${state.temporalNote}`,
+    ...(unansweredLine ? [unansweredLine] : []),
     '',
     '## 关系记忆',
     relationship.trim(),
