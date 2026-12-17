@@ -261,6 +261,54 @@ export function apply(ctx) {
     },
   })
 
+  // 3b. Automatically wrap DSH's CompactionEngine on this companion preset so BOTH
+  // automatic token-pressure compaction AND native `/compact` ALWAYS archive full turns
+  // to workspace L3 `archive/` and consolidate L1/L2 memory BEFORE pruning the model surface!
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['compaction'], (cCtx) => {
+      const engine = cCtx.compaction
+      if (!engine || engine.__dshPersonaWrapped) return
+      const origIfNeeded = typeof engine.compactIfNeeded === 'function' ? engine.compactIfNeeded.bind(engine) : null
+      const origNow = typeof engine.compactNow === 'function' ? engine.compactNow.bind(engine) : null
+
+      function preArchive(agent, reason) {
+        try {
+          const { cwd, personaId } = resolveActive(agent?.session)
+          const bundle = readFullPersonaBundle(cwd, personaId)
+          archiveAndConsolidateSession({
+            workspaceCwd: cwd,
+            personaId,
+            personaName: bundle.persona.meta.name,
+            session: agent?.session,
+            reason,
+          })
+        } catch {
+          // Never block DSH compaction if archival hits a transient FS error
+        }
+      }
+
+      if (origIfNeeded) {
+        engine.compactIfNeeded = async function wrappedCompactIfNeeded(agent, trigger, signal) {
+          preArchive(agent, `auto-${trigger || 'pressure'}`)
+          return origIfNeeded(agent, trigger, signal)
+        }
+      }
+      if (origNow) {
+        engine.compactNow = async function wrappedCompactNow(agent, signal, sourceCommandId) {
+          preArchive(agent, 'manual-compact')
+          return origNow(agent, signal, sourceCommandId)
+        }
+      }
+      engine.__dshPersonaWrapped = true
+
+      cCtx.effect(() => () => {
+        if (origIfNeeded) engine.compactIfNeeded = origIfNeeded
+        if (origNow) engine.compactNow = origNow
+        delete engine.__dshPersonaWrapped
+      })
+    })
+  }
+
   // 4. Keep session binding refreshed & reset unanswered proactive count on real human messages
   if (typeof ctx.on === 'function') {
     ctx.on('agent/pre-step', (payload, next) => {

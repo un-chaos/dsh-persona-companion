@@ -7,6 +7,7 @@ import {
   ensureWorkspaceCompanion,
   readEpisodes,
   readJsonSafe,
+  saveRecentHandoff,
   writeFileAtomicSync,
 } from './store.js'
 
@@ -178,6 +179,16 @@ export function archiveAndConsolidateSession({ workspaceCwd, personaId, personaN
       appendCoreMemory(workspaceCwd, personaId, ep.summary)
       promotedCount++
     }
+  }
+
+  // Also save the latest 6 verbatim turns into recent_handoff.md so seamless page resets keep conversational warmth
+  const tailTurns = turns.slice(-6)
+  if (tailTurns.length > 0) {
+    const handoffLines = tailTurns.map((t) => {
+      const speaker = t.role === 'user' ? '对方' : (personaName || '你')
+      return `- ${speaker}：${t.text.replace(/\s+/g, ' ').slice(0, 300)}`
+    })
+    saveRecentHandoff(workspaceCwd, personaId, handoffLines.join('\n'))
   }
 
   return {

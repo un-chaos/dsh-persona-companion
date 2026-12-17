@@ -178,6 +178,7 @@ export function ensurePersonaFiles(workspaceCwd, personaId, templateMd = null) {
   const episodesPath = path.join(memDir, 'episodes.jsonl')
   const routinePath = path.join(pDir, 'routine.json')
   const wakeupPath = path.join(pDir, 'wakeup.json')
+  const handoffPath = path.join(pDir, 'recent_handoff.md')
 
   if (!fs.existsSync(personaPath)) {
     const fallbackMd =
@@ -218,6 +219,7 @@ export function ensurePersonaFiles(workspaceCwd, personaId, templateMd = null) {
     episodesPath,
     routinePath,
     wakeupPath,
+    handoffPath,
     archiveDir,
   }
 }
@@ -603,6 +605,23 @@ export function recordWakeupFired(workspaceCwd, personaId, { beatId = null, coun
   return next
 }
 
+export function readRecentHandoff(workspaceCwd, personaId) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  if (!fs.existsSync(files.handoffPath)) return ''
+  return fs.readFileSync(files.handoffPath, 'utf8').trim()
+}
+
+export function saveRecentHandoff(workspaceCwd, personaId, content) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const text = String(content || '').trim()
+  if (!text) {
+    try { fs.unlinkSync(files.handoffPath) } catch {}
+    return ''
+  }
+  writeFileAtomicSync(files.handoffPath, text + '\n')
+  return text
+}
+
 export function readFullPersonaBundle(workspaceCwd, personaId) {
   const { config, personaId: resolvedId } = ensureWorkspaceCompanion(workspaceCwd, personaId)
   const files = ensurePersonaFiles(workspaceCwd, resolvedId)
@@ -698,8 +717,11 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
   const bundle = readFullPersonaBundle(workspaceCwd, personaId)
   const { persona, state, wakeup, relationship, coreMemory, episodes, sharedUser, config } = bundle
 
-  // Pick pinned + most recent vivid episodes (respect hotEpisodesLimit)
-  const pinnedEps = episodes.filter((e) => e.clarity === 'pinned')
+  // Pick top pinned (capped to avoid prompt bloat) + most recent vivid episodes
+  const pinnedEps = episodes
+    .filter((e) => e.clarity === 'pinned')
+    .sort((a, b) => (b.salience || 0) - (a.salience || 0) || Date.parse(b.lastRecalledAt || b.createdAt) - Date.parse(a.lastRecalledAt || a.createdAt))
+    .slice(0, config.maxPinnedInPrompt ?? 8)
   const vividEps = episodes
     .filter((e) => e.clarity === 'vivid')
     .sort((a, b) => Date.parse(b.lastRecalledAt || b.createdAt) - Date.parse(a.lastRecalledAt || a.createdAt))
@@ -747,11 +769,15 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
     parts.push('', '## 关于对方的公共档案', sharedUser.trim())
   }
 
+  const recentHandoff = readRecentHandoff(workspaceCwd, personaId)
   parts.push(
     '',
     '## 近期鲜明情景记忆（L2）',
     hotEpLines.length ? hotEpLines.join('\n') : '- （暂无近期情景记录）',
     `> 另有 ${fadedCount} 条淡化记忆、${dormantCount} 条沉底记忆与 ${bundle.archives.length} 页原文归档；聊到往事时请调用 \`companion_recall_memory\` 或 \`companion_read_archive\` 回忆，绝不胡编。`,
+    ...(recentHandoff
+      ? ['', '## 上次归档衔接（仅用于无缝延续语境，勿提及“归档/衔接”）', recentHandoff]
+      : []),
     '',
     '## 内在纪律',
     '- 始终以角色身份自然回应，保持连贯口吻，绝不提及“系统提示词”“工具调用”“JSON”或以客服/工程汇报体破坏沉浸感。',
