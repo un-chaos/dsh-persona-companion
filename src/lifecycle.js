@@ -100,10 +100,36 @@ export const DEFAULT_WAKEUP = {
     { id: 'evening', label: '傍晚冒泡', time: '19:30', enabled: true },
     { id: 'night', label: '睡前催睡', time: '23:15', enabled: true },
   ],
+  // Scheme B: short-term after-chat nudge (pre-rolled once per human turn to avoid per-minute spam)
+  shortFollowupEnabled: true,
+  shortFollowupMinMinutes: 12,
+  shortFollowupMaxMinutes: 25,
+  shortFollowupChance: 0.65,
+  shortFollowupNextAt: null,
+  shortFollowupDoneForMsgAt: null,
+  // Scheme A: character self-scheduled follow-up (auto-cancelled if user replies first)
+  pendingFollowup: null,
+  // Scheme C: optional local foreground window presence (privacy-filtered, off by default)
+  presenceEnabled: false,
+  presenceBlockedKeywords: [],
   lastUserMessageAt: null,
+  previousUserMessageAt: null,
   lastWakeupAt: null,
   unansweredCount: 0,
   firedBeatsByDate: {},
+}
+
+/** Pre-roll one optional short-term after-chat nudge timestamp for the current human message. */
+export function planShortFollowupAt(wakeupConfig, now = new Date(), rng = Math.random) {
+  const cfg = { ...DEFAULT_WAKEUP, ...(wakeupConfig || {}) }
+  if (!cfg.shortFollowupEnabled) return null
+  const chance = Math.min(1, Math.max(0.05, Number(cfg.shortFollowupChance ?? 0.65)))
+  if (rng() > chance) return null
+  const minM = Math.max(3, Math.min(120, Math.round(Number(cfg.shortFollowupMinMinutes ?? 12))))
+  const maxM = Math.max(minM, Math.min(180, Math.round(Number(cfg.shortFollowupMaxMinutes ?? 25))))
+  const delayMin = minM + rng() * (maxM - minM)
+  const nowDate = now instanceof Date ? now : new Date(now)
+  return new Date(nowDate.getTime() + Math.round(delayMin * 60_000)).toISOString()
 }
 
 /** Parse "HH:MM" into minutes since 00:00 (0..1440). */
@@ -325,7 +351,7 @@ export function blendStateWithLifeCycle(effectiveState, routine, now = new Date(
 
 /**
  * Pure, zero-token eligibility check for proactive wake-up.
- * Returns `{ shouldWake: boolean, kind?: 'daily-beat' | 'idle-checkin', beat?, reason }`.
+ * Returns `{ shouldWake: boolean, kind?: 'self-followup' | 'short-followup' | 'daily-beat' | 'idle-checkin', beat?, followup?, reason }`.
  */
 export function evaluateWakeupEligibility(wakeupConfig, now = new Date(), timeZone) {
   const cfg = { ...DEFAULT_WAKEUP, ...(wakeupConfig || {}) }
@@ -343,14 +369,48 @@ export function evaluateWakeupEligibility(wakeupConfig, now = new Date(), timeZo
   }
 
   const nowMs = now.getTime()
+  const lastUserMs = cfg.lastUserMessageAt ? Date.parse(cfg.lastUserMessageAt) : 0
+  const idleSinceUserMin = lastUserMs ? (nowMs - lastUserMs) / 60_000 : Infinity
+  const idleThreshold = Math.max(30, Number(cfg.idleMinutes) || 180)
+
+  // 0a. Scheme A: Character self-scheduled follow-up (highest priority, respects quietHours & maxUnanswered)
+  if (cfg.pendingFollowup && cfg.pendingFollowup.fireAt) {
+    const fireMs = Date.parse(cfg.pendingFollowup.fireAt)
+    if (Number.isFinite(fireMs) && nowMs >= fireMs) {
+      return {
+        shouldWake: true,
+        kind: 'self-followup',
+        followup: cfg.pendingFollowup,
+        reason: 'self-followup',
+      }
+    }
+  }
+
+  // 0b. Scheme B: Short-term after-chat nudge (at most once per human turn, only when unanswered === 0 and no pending self-followup)
+  if (
+    cfg.shortFollowupEnabled &&
+    !cfg.pendingFollowup &&
+    unanswered === 0 &&
+    lastUserMs &&
+    cfg.shortFollowupNextAt &&
+    cfg.shortFollowupDoneForMsgAt !== cfg.lastUserMessageAt
+  ) {
+    const nextMs = Date.parse(cfg.shortFollowupNextAt)
+    const maxShortWindowMin = Math.max(90, idleThreshold)
+    if (Number.isFinite(nextMs) && nowMs >= nextMs && idleSinceUserMin <= maxShortWindowMin) {
+      return {
+        shouldWake: true,
+        kind: 'short-followup',
+        reason: `short-followup:${Math.round(idleSinceUserMin)}m`,
+      }
+    }
+  }
+
   const lastWakeMs = cfg.lastWakeupAt ? Date.parse(cfg.lastWakeupAt) : 0
   const cooldownMs = Math.max(15, Number(cfg.cooldownMinutes) || 240) * 60_000
   if (lastWakeMs && nowMs - lastWakeMs < cooldownMs) {
     return { shouldWake: false, reason: 'cooldown' }
   }
-
-  const lastUserMs = cfg.lastUserMessageAt ? Date.parse(cfg.lastUserMessageAt) : 0
-  const idleSinceUserMin = lastUserMs ? (nowMs - lastUserMs) / 60_000 : Infinity
 
   // 1. Check daily rhythm beats (within a 20-minute window after beat time, once per date)
   const today = getLocalDateKey(now, timeZone)
@@ -370,7 +430,6 @@ export function evaluateWakeupEligibility(wakeupConfig, now = new Date(), timeZo
   }
 
   // 2. Check idle check-in (only after user has actually interacted at least once, and been idle >= idleMinutes)
-  const idleThreshold = Math.max(30, Number(cfg.idleMinutes) || 180)
   if (lastUserMs && idleSinceUserMin >= idleThreshold) {
     return { shouldWake: true, kind: 'idle-checkin', reason: `idle:${Math.round(idleSinceUserMin)}m` }
   }
@@ -379,20 +438,56 @@ export function evaluateWakeupEligibility(wakeupConfig, now = new Date(), timeZo
 }
 
 /** Build the subtle internal wake-up instruction delivered via DSH Schedule into the companion session. */
-export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind, beat, now = new Date(), timeZone }) {
+export function buildProactiveWakeupPrompt({
+  personaName,
+  lifeSlot,
+  wakeup,
+  kind,
+  beat,
+  followup,
+  presence,
+  now = new Date(),
+  timeZone,
+}) {
   const unanswered = Number(wakeup?.unansweredCount) || 0
   const clock = getZonedDateParts(now, timeZone)
   const timeStr = clock.formatted
   const gapStr = wakeup?.lastUserMessageAt ? describeTimeGap(wakeup.lastUserMessageAt, now, timeZone) : ''
+  const presenceHint = presence?.safeSummary
+    ? `\n你余光瞥见对方电脑前台大概在：${presence.safeSummary}（仅作自然语境参考，切勿像监控一样逐字念出窗口名或程序名，觉得自然才顺嘴带一句）。`
+    : ''
   const waitHint =
     unanswered > 0
       ? `（你之前已经主动冒泡过 ${unanswered} 次他还没回，这次语气更克制、带一点点小委屈或嘴硬，发完这一句就安静等他）`
       : '（这是你主动来找他搭话，自然一点，像微信突然发来的一两句短消息）'
 
+  if (kind === 'self-followup' && followup) {
+    const hintLine = followup.hint ? `\n你原本想顺口说/语气参考：${followup.hint}` : ''
+    return (
+      `[角色自主跟进 · ${timeStr}]\n` +
+      `你刚才心里记着过一会儿再找对方（原因：${followup.reason || '突然想起想再问一句'}）。现在时间到了，对方还没回复（距上次对话：${gapStr || '刚聊完不久'}）。` +
+      `${hintLine}${presenceHint}\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+      `请完全以${personaName}的口吻，自然地发 1～2 句短消息接着聊或轻轻问候一句。${waitHint}\n` +
+      `不要提及“定时任务”“预约跟进”“系统指令”等任何元词汇，顺手可用 companion_update_status 更新此刻状态。`
+    )
+  }
+
+  if (kind === 'short-followup') {
+    return (
+      `[聊后轻追问 · ${timeStr}]\n` +
+      `你们刚才还在聊天，一转眼已经过了 ${gapStr || '十几分钟'}，对方突然没接话了。` +
+      `${presenceHint}\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+      `请完全以${personaName}的口吻，自然地发 1～2 句短消息轻轻戳一下他（比如随口问一句在忙啥呢、或者补一句你刚想起来的念头），别太黏也别太生硬。${waitHint}\n` +
+      `不要提及“自动唤起”“轻追问”“系统指令”等任何元词汇，顺手可用 companion_update_status 更新此刻状态。`
+    )
+  }
+
   if (kind === 'daily-beat' && beat) {
     return (
       `[生活节律自动唤起 · ${beat.label} · ${timeStr}]\n` +
-      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}${presenceHint}\n` +
       `请完全以${personaName}的口吻，自然地主动给对方发 1～2 句短消息打个招呼或随口念叨一句。${waitHint}\n` +
       `不要提及“定时任务”“自动唤起”“系统指令”等任何元词汇，顺手可用 companion_update_status 更新此刻状态。`
     )
@@ -401,14 +496,14 @@ export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind
   if (kind === 'manual-test') {
     return (
       `[主动唤起演示 · ${timeStr}]\n` +
-      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}${presenceHint}\n` +
       `请完全以${personaName}的口吻，假装你突然想起他，自然地主动发 1～2 句短消息戳他一下，并顺手用 companion_update_status 更新右侧栏状态。不要提及任何系统或测试字眼。`
     )
   }
 
   return (
     `[久未互动自动唤起 · ${timeStr}]\n` +
-    `对方已经好一阵子没来找你说话了（${gapStr || '已有一段时间未互动'}）。现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+    `对方已经好一阵子没来找你说话了（${gapStr || '已有一段时间未互动'}）。现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${presenceHint}\n` +
     `请完全以${personaName}的口吻，自然地主动发 1～2 句短消息试探/念叨他一下。${waitHint}\n` +
     `不要提及“定时任务”“自动唤起”等系统词，顺手可用 companion_update_status 更新此刻状态。`
   )

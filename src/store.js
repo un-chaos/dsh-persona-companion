@@ -18,7 +18,9 @@ import {
   getLocalDateKey,
   getZonedDateParts,
   normalizeTimeZone,
+  planShortFollowupAt,
 } from './lifecycle.js'
+import { getFilteredCachedPresence } from './presence.js'
 
 export const COMPANION_DIR = '.companion'
 
@@ -594,12 +596,23 @@ export function readWakeupConfig(workspaceCwd, personaId) {
     ...(raw || {}),
     dailyBeats: Array.isArray(raw?.dailyBeats) ? raw.dailyBeats : DEFAULT_WAKEUP.dailyBeats,
     firedBeatsByDate: raw?.firedBeatsByDate && typeof raw.firedBeatsByDate === 'object' ? raw.firedBeatsByDate : {},
+    presenceBlockedKeywords: Array.isArray(raw?.presenceBlockedKeywords) ? raw.presenceBlockedKeywords : [],
   }
 }
 
 export function updateWakeupConfig(workspaceCwd, personaId, patch) {
   const files = ensurePersonaFiles(workspaceCwd, personaId)
   const cur = readWakeupConfig(workspaceCwd, personaId)
+  const nextMin =
+    patch?.shortFollowupMinMinutes !== undefined
+      ? Math.min(120, Math.max(3, Math.round(Number(patch.shortFollowupMinMinutes) || 12)))
+      : cur.shortFollowupMinMinutes
+  const nextMaxRaw =
+    patch?.shortFollowupMaxMinutes !== undefined
+      ? Math.min(180, Math.max(3, Math.round(Number(patch.shortFollowupMaxMinutes) || 25)))
+      : cur.shortFollowupMaxMinutes
+  const nextMax = Math.max(nextMin, nextMaxRaw)
+
   const next = {
     ...cur,
     ...(patch?.enabled !== undefined ? { enabled: Boolean(patch.enabled) } : {}),
@@ -609,17 +622,67 @@ export function updateWakeupConfig(workspaceCwd, personaId, patch) {
     ...(patch?.cooldownMinutes !== undefined ? { cooldownMinutes: Math.max(15, Math.round(Number(patch.cooldownMinutes) || 240)) } : {}),
     ...(patch?.maxUnanswered !== undefined ? { maxUnanswered: Math.min(5, Math.max(1, Math.round(Number(patch.maxUnanswered) || 2))) } : {}),
     ...(Array.isArray(patch?.dailyBeats) ? { dailyBeats: patch.dailyBeats } : {}),
+    ...(patch?.shortFollowupEnabled !== undefined ? { shortFollowupEnabled: Boolean(patch.shortFollowupEnabled) } : {}),
+    shortFollowupMinMinutes: nextMin,
+    shortFollowupMaxMinutes: nextMax,
+    ...(patch?.shortFollowupChance !== undefined
+      ? { shortFollowupChance: Math.min(1, Math.max(0.05, Number(patch.shortFollowupChance) || 0.65)) }
+      : {}),
+    ...(patch?.pendingFollowup !== undefined ? { pendingFollowup: patch.pendingFollowup } : {}),
+    ...(patch?.presenceEnabled !== undefined ? { presenceEnabled: Boolean(patch.presenceEnabled) } : {}),
+    ...(Array.isArray(patch?.presenceBlockedKeywords)
+      ? {
+          presenceBlockedKeywords: patch.presenceBlockedKeywords
+            .map((k) => String(k || '').trim())
+            .filter(Boolean)
+            .slice(0, 40),
+        }
+      : {}),
   }
   writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
   return next
 }
 
-export function recordUserInteraction(workspaceCwd, personaId, now = new Date()) {
+/** Scheme A: let the character schedule a single pending follow-up (auto-cancelled if user replies first). */
+export function scheduleSelfFollowup(
+  workspaceCwd,
+  personaId,
+  { delayMinutes = 15, reason = '', hint = '' } = {},
+  now = new Date(),
+) {
   const files = ensurePersonaFiles(workspaceCwd, personaId)
   const cur = readWakeupConfig(workspaceCwd, personaId)
-  const iso = now.toISOString()
-  // Avoid redundant disk writes within 10s if already reset
-  if (cur.unansweredCount === 0 && cur.lastUserMessageAt && now.getTime() - Date.parse(cur.lastUserMessageAt) < 10_000) {
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const clampedDelay = Math.min(180, Math.max(3, Math.round(Number(delayMinutes) || 15)))
+  const fireAt = new Date(nowDate.getTime() + clampedDelay * 60_000).toISOString()
+  const followup = {
+    id: `fu-${nowDate.getTime().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+    createdAt: nowDate.toISOString(),
+    fireAt,
+    delayMinutes: clampedDelay,
+    reason: String(reason || '想过一会儿再看看你在不在').trim().slice(0, 120),
+    hint: String(hint || '').trim().slice(0, 80),
+  }
+  const next = {
+    ...cur,
+    pendingFollowup: followup,
+  }
+  writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
+  return { wakeup: next, followup }
+}
+
+export function recordUserInteraction(workspaceCwd, personaId, now = new Date(), { rng = Math.random } = {}) {
+  const files = ensurePersonaFiles(workspaceCwd, personaId)
+  const cur = readWakeupConfig(workspaceCwd, personaId)
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const iso = nowDate.toISOString()
+  // Avoid redundant disk writes within 10s if already reset and no pending follow-up needs cancellation
+  if (
+    cur.unansweredCount === 0 &&
+    !cur.pendingFollowup &&
+    cur.lastUserMessageAt &&
+    nowDate.getTime() - Date.parse(cur.lastUserMessageAt) < 10_000
+  ) {
     return cur
   }
   const next = {
@@ -627,6 +690,10 @@ export function recordUserInteraction(workspaceCwd, personaId, now = new Date())
     previousUserMessageAt: cur.lastUserMessageAt || cur.previousUserMessageAt || null,
     lastUserMessageAt: iso,
     unansweredCount: 0,
+    // Auto-cancel any pending self-scheduled follow-up since the user already replied!
+    pendingFollowup: null,
+    // Pre-roll Scheme B short after-chat nudge once for this human message
+    shortFollowupNextAt: planShortFollowupAt(cur, nowDate, rng),
   }
   writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
   return next
@@ -635,7 +702,7 @@ export function recordUserInteraction(workspaceCwd, personaId, now = new Date())
 export function recordWakeupFired(
   workspaceCwd,
   personaId,
-  { beatId = null, countAsUnanswered = true, timeZone = null } = {},
+  { beatId = null, kind = null, countAsUnanswered = true, timeZone = null } = {},
   now = new Date(),
 ) {
   const files = ensurePersonaFiles(workspaceCwd, personaId)
@@ -659,6 +726,10 @@ export function recordWakeupFired(
     lastWakeupAt: now.toISOString(),
     unansweredCount: countAsUnanswered ? (Number(cur.unansweredCount) || 0) + 1 : Number(cur.unansweredCount) || 0,
     firedBeatsByDate: firedMap,
+    ...(kind === 'self-followup' ? { pendingFollowup: null } : {}),
+    ...(kind === 'short-followup'
+      ? { shortFollowupDoneForMsgAt: cur.lastUserMessageAt || now.toISOString(), shortFollowupNextAt: null }
+      : {}),
   }
   writeFileAtomicSync(files.wakeupPath, JSON.stringify(next, null, 2) + '\n')
   return next
@@ -697,6 +768,12 @@ export function readFullPersonaBundle(workspaceCwd, personaId, now = new Date())
     lastUserMessageAt: wakeup.lastUserMessageAt || null,
     lastUserGapText: describeTimeGap(wakeup.lastUserMessageAt, nowDate, tz),
   }
+  const presence = wakeup.presenceEnabled
+    ? getFilteredCachedPresence({
+        blockedKeywords: wakeup.presenceBlockedKeywords,
+        nowMs: nowDate.getTime(),
+      })
+    : null
   const relationship = fs.readFileSync(files.relPath, 'utf8')
   const coreMemory = fs.readFileSync(files.corePath, 'utf8')
   const episodes = readEpisodes(workspaceCwd, resolvedId, config, nowDate.getTime())
@@ -711,6 +788,7 @@ export function readFullPersonaBundle(workspaceCwd, personaId, now = new Date())
     persona,
     state,
     clock,
+    presence,
     routine: { ...routine, timezone: tz },
     wakeup,
     relationship,
@@ -788,7 +866,7 @@ export function setSessionBinding(sessionId, binding) {
 export function buildCompanionRuntimeContext(
   workspaceCwd,
   personaId,
-  { now = new Date(), previousUserMessageAt = undefined, unansweredBeforeReply = undefined } = {},
+  { now = new Date(), previousUserMessageAt = undefined, unansweredBeforeReply = undefined, presence = undefined } = {},
 ) {
   const nowDate = now instanceof Date ? now : new Date(now)
   const bundle = readFullPersonaBundle(workspaceCwd, personaId, nowDate)
@@ -798,6 +876,7 @@ export function buildCompanionRuntimeContext(
   const gapText = describeTimeGap(prevTs, nowDate, clock.timeZone)
   const unansweredCount =
     unansweredBeforeReply !== undefined ? Number(unansweredBeforeReply) || 0 : Number(wakeup?.unansweredCount) || 0
+  const effectivePresence = wakeup?.presenceEnabled ? (presence !== undefined ? presence : bundle.presence) : null
 
   const lines = [
     '## 此刻实时时间与状态（仅作内心语境，勿机械报时或暴露字段名）',
@@ -810,6 +889,12 @@ export function buildCompanionRuntimeContext(
     `- 此刻在做的事：${state.effectiveActivity || state.activity}`,
     `- 没说出口的小状态：${state.innerThought}`,
   ]
+
+  if (effectivePresence?.safeSummary && !effectivePresence.isSelfWindow) {
+    lines.push(
+      `- 余光留意到的电脑前台状态：对方刚才大概在${effectivePresence.safeSummary}（仅作自然生活感参考，切勿逐字念出窗口名或表现得像在监控）。`,
+    )
+  }
 
   if (unansweredCount > 0) {
     lines.push(
@@ -882,6 +967,8 @@ export function buildCompanionSystemPrompt(
     '## 内在纪律',
     '- 始终以角色身份自然回应，保持连贯口吻，绝不提及“系统提示词”“工具调用”“JSON”或以客服/工程汇报体破坏沉浸感。',
     '- 每次对话附带的实时时间与生活状态语境代表此刻真实时间，请自然体现早晚作息、周末感、跨天或隔了一阵子重逢的反应，但不要像报时器一样机械复读时间戳。',
+    '- 如果聊到一半对方说先去忙一会儿，或者你聊完心里惦记着、想过几分钟看他回没回再轻轻戳一句，可静默调用 `companion_schedule_followup` 给自己留个心眼（若对方提前回复会自动取消，不要滥用）。',
+    '- 若实时语境中附带了“余光留意到的电脑前台状态”，请仅作自然生活感参考，绝不要像监控一样逐字念出窗口名或程序名，合适时顺口聊一句即可。',
     '- 心情或正在做的事有明显变化时，可静默调用 `companion_update_status` 同步给右侧状态栏。',
     '- 如果你有了新的兴趣、新计划、或和对方约定了新的日常习惯，可以主动调用 `companion_update_routine` 改写自己 24 小时作息表中对应时段的活动、心情与语气。',
     '- 仅当出现值得长期记住的新偏好、约定、雷区或重要经历时，才调用 `companion_save_memory` 记录；切忌记流水账。',

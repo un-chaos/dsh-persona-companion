@@ -28,6 +28,7 @@ import {
   evaluateWakeupEligibility,
   resolveCurrentLifeSlot,
 } from './lifecycle.js'
+import { getFilteredCachedPresence, refreshForegroundPresenceAsync } from './presence.js'
 
 export const name = 'dsh-persona-companion'
 
@@ -143,6 +144,7 @@ export function apply(root) {
       try {
         const bindings = loadBindings()
         const now = new Date()
+        let anyPresenceEnabled = false
         for (const [sessionId, binding] of Object.entries(bindings)) {
           if (!binding || binding.mode !== 'companion' || !binding.cwd || !binding.personaId) continue
           let wakeup
@@ -153,9 +155,19 @@ export function apply(root) {
           } catch {
             continue
           }
+          if (wakeup.presenceEnabled) anyPresenceEnabled = true
           const timeZone = routine?.timezone
           const decision = evaluateWakeupEligibility(wakeup, now, timeZone)
           if (!decision.shouldWake) continue
+
+          let presence = null
+          if (wakeup.presenceEnabled) {
+            await refreshForegroundPresenceAsync({ force: true })
+            presence = getFilteredCachedPresence({
+              blockedKeywords: wakeup.presenceBlockedKeywords,
+              nowMs: now.getTime(),
+            })
+          }
 
           const bundle = readFullPersonaBundle(binding.cwd, binding.personaId, now)
           const lifeSlot = resolveCurrentLifeSlot(bundle.routine, now)
@@ -165,6 +177,8 @@ export function apply(root) {
             wakeup,
             kind: decision.kind,
             beat: decision.beat,
+            followup: decision.followup,
+            presence,
             now,
             timeZone: bundle.routine.timezone,
           })
@@ -173,13 +187,24 @@ export function apply(root) {
           recordWakeupFired(
             binding.cwd,
             binding.personaId,
-            { beatId: decision.beat?.id || null, countAsUnanswered: true, timeZone: bundle.routine.timezone },
+            {
+              beatId: decision.beat?.id || null,
+              kind: decision.kind,
+              countAsUnanswered: true,
+              timeZone: bundle.routine.timezone,
+            },
             now,
           )
+          const titleSuffix =
+            decision.kind === 'self-followup'
+              ? '想起再找你'
+              : decision.kind === 'short-followup'
+                ? '聊后轻戳'
+                : decision.beat?.label || '主动冒泡'
           try {
             await ctx.schedule.create(
               {
-                title: `${bundle.persona.meta.name} · ${decision.beat?.label || '主动冒泡'}`,
+                title: `${bundle.persona.meta.name} · ${titleSuffix}`,
                 prompt,
                 timing: { kind: 'after', afterSeconds: 1 },
                 target: { kind: 'session', sessionId },
@@ -189,6 +214,11 @@ export function apply(root) {
           } catch {
             // Session might have been deleted or archived; ignore silently
           }
+        }
+
+        // Keep background presence cache gently warm when at least one companion has presenceEnabled
+        if (anyPresenceEnabled) {
+          void refreshForegroundPresenceAsync({ minIntervalMs: 45_000 })
         }
       } finally {
         runningTick = false
@@ -240,6 +270,9 @@ export function apply(root) {
               setSessionBinding(sessionId, { cwd: info.cwd, personaId: ensured.personaId, mode: 'companion' })
             }
             const bundle = readFullPersonaBundle(info.cwd, ensured.personaId)
+            if (bundle.wakeup?.presenceEnabled) {
+              void refreshForegroundPresenceAsync({ minIntervalMs: 30_000 })
+            }
             return sendJson(res, 200, { active: true, sessionId, bundle })
           }
 
@@ -311,11 +344,20 @@ export function apply(root) {
             const now = new Date()
             const bundle = readFullPersonaBundle(cwd, personaId, now)
             const lifeSlot = resolveCurrentLifeSlot(bundle.routine, now)
+            let presence = null
+            if (bundle.wakeup?.presenceEnabled) {
+              await refreshForegroundPresenceAsync({ force: true })
+              presence = getFilteredCachedPresence({
+                blockedKeywords: bundle.wakeup.presenceBlockedKeywords,
+                nowMs: now.getTime(),
+              })
+            }
             const prompt = buildProactiveWakeupPrompt({
               personaName: bundle.persona.meta.name,
               lifeSlot,
               wakeup: bundle.wakeup,
               kind: 'manual-test',
+              presence,
               now,
               timeZone: bundle.routine.timezone,
             })

@@ -21,6 +21,7 @@ import {
   recordUserInteraction,
   recordWakeupFired,
   saveRoutine,
+  scheduleSelfFollowup,
   setSessionBinding,
   updateEpisode,
   updatePersonaState,
@@ -31,12 +32,18 @@ import { archiveAndConsolidateSession } from '../src/archiver.js'
 import {
   DEFAULT_ROUTINE,
   blendStateWithLifeCycle,
+  buildProactiveWakeupPrompt,
   describeTimeGap,
   evaluateWakeupEligibility,
   getZonedDateParts,
   isInQuietHours,
   resolveCurrentLifeSlot,
 } from '../src/lifecycle.js'
+import {
+  __setMockPresenceSampleForTest,
+  getFilteredCachedPresence,
+  sanitizeForegroundActivity,
+} from '../src/presence.js'
 import { apply as applyPresetRuntime } from '../src/preset-runtime.js'
 
 function makeTempWorkspace() {
@@ -395,6 +402,130 @@ test('preset-runtime agent/pre-step records user interaction without payload.ses
     assert.match(rtText, /主动冒泡过 1 次/)
   } finally {
     setSessionBinding(testSessionId, null)
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('Scheme A (self-followup auto-cancel & fire) + Scheme B (short after-chat nudge once per turn)', () => {
+  const ws = makeTempWorkspace()
+  try {
+    ensureWorkspaceCompanion(ws, 'linxi')
+    saveRoutine(ws, 'linxi', { timezone: 'Asia/Shanghai' })
+    updateWakeupConfig(ws, 'linxi', {
+      enabled: true,
+      quietStart: '00:30',
+      quietEnd: '08:30',
+      shortFollowupEnabled: true,
+      shortFollowupMinMinutes: 10,
+      shortFollowupMaxMinutes: 20,
+      shortFollowupChance: 1.0,
+    })
+
+    const t0 = new Date('2026-12-18T06:00:00Z') // 14:00 Beijing
+    // Deterministic rng=0.5 -> shortFollowup scheduled at +15 min (14:15 Beijing)
+    recordUserInteraction(ws, 'linxi', t0, { rng: () => 0.5 })
+    const w0 = readWakeupConfig(ws, 'linxi')
+    assert.ok(w0.shortFollowupNextAt)
+
+    // Scheme A: character schedules a 10-minute self-followup (14:10 Beijing)
+    scheduleSelfFollowup(ws, 'linxi', { delayMinutes: 10, reason: '他说去倒水，等下问一句回来没', hint: '随口问问' }, t0)
+    const wA = readWakeupConfig(ws, 'linxi')
+    assert.ok(wA.pendingFollowup)
+
+    // Before 14:10 -> not due yet
+    assert.equal(evaluateWakeupEligibility(wA, new Date('2026-12-18T06:05:00Z'), 'Asia/Shanghai').shouldWake, false)
+
+    // At 14:11 -> Scheme A self-followup fires with highest priority
+    const decA = evaluateWakeupEligibility(wA, new Date('2026-12-18T06:11:00Z'), 'Asia/Shanghai')
+    assert.equal(decA.shouldWake, true)
+    assert.equal(decA.kind, 'self-followup')
+    const pA = buildProactiveWakeupPrompt({
+      personaName: '林汐',
+      lifeSlot: resolveCurrentLifeSlot(DEFAULT_ROUTINE, new Date('2026-12-18T06:11:00Z')),
+      wakeup: wA,
+      kind: decA.kind,
+      followup: decA.followup,
+      now: new Date('2026-12-18T06:11:00Z'),
+      timeZone: 'Asia/Shanghai',
+    })
+    assert.match(pA, /角色自主跟进/)
+    assert.match(pA, /倒水/)
+
+    // Firing Scheme A clears pendingFollowup and increments unansweredCount
+    recordWakeupFired(ws, 'linxi', { kind: 'self-followup', timeZone: 'Asia/Shanghai' }, new Date('2026-12-18T06:11:00Z'))
+    assert.equal(readWakeupConfig(ws, 'linxi').pendingFollowup, null)
+
+    // If user replies before a pending self-followup fires, it auto-cancels!
+    const t1 = new Date('2026-12-18T06:20:00Z') // 14:20 Beijing
+    scheduleSelfFollowup(ws, 'linxi', { delayMinutes: 15, reason: '待会儿问一句' }, t1)
+    assert.ok(readWakeupConfig(ws, 'linxi').pendingFollowup)
+    const t2 = new Date('2026-12-18T06:25:00Z') // 14:25 Beijing (user replies early)
+    recordUserInteraction(ws, 'linxi', t2, { rng: () => 0.5 })
+    const w2 = readWakeupConfig(ws, 'linxi')
+    assert.equal(w2.pendingFollowup, null)
+    assert.equal(w2.unansweredCount, 0)
+
+    // Scheme B: 16 minutes after t2 (14:41 Beijing) with no reply -> short-followup fires ONCE
+    const t3 = new Date('2026-12-18T06:41:00Z')
+    const decB = evaluateWakeupEligibility(w2, t3, 'Asia/Shanghai')
+    assert.equal(decB.shouldWake, true)
+    assert.equal(decB.kind, 'short-followup')
+    recordWakeupFired(ws, 'linxi', { kind: 'short-followup', timeZone: 'Asia/Shanghai' }, t3)
+    const wAfterB = readWakeupConfig(ws, 'linxi')
+    assert.equal(wAfterB.shortFollowupNextAt, null)
+    assert.equal(evaluateWakeupEligibility(wAfterB, new Date('2026-12-18T06:45:00Z'), 'Asia/Shanghai').shouldWake, false)
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('Scheme C (foreground presence privacy blocklist, sanitization, and opt-in context injection)', () => {
+  const ws = makeTempWorkspace()
+  try {
+    ensureWorkspaceCompanion(ws, 'linxi')
+    saveRoutine(ws, 'linxi', { timezone: 'Asia/Shanghai' })
+
+    // Built-in privacy blocklist hides sensitive windows completely
+    assert.equal(sanitizeForegroundActivity('msedge', '支付宝 - 收银台付款').blocked, true)
+    assert.equal(sanitizeForegroundActivity('chrome', '1Password - Sign In').blocked, true)
+    assert.equal(sanitizeForegroundActivity('chrome', '隐私窗口 - InPrivate').blocked, true)
+    // Custom user blocked keyword works
+    assert.equal(sanitizeForegroundActivity('chrome', '公司内部财务报表', ['财务报表']).blocked, true)
+
+    // Friendly categorization + URL/email stripping
+    const bili = sanitizeForegroundActivity('msedge', '【鸣潮】新版本实机演示 - 哔哩哔哩 - Microsoft Edge')
+    assert.equal(bili.blocked, false)
+    assert.match(bili.safeSummary, /刷 B 站/)
+    assert.doesNotMatch(bili.safeSummary, /Microsoft Edge/)
+
+    const code = sanitizeForegroundActivity('Code', 'store.js - dsh-persona-companion - Visual Studio Code')
+    assert.equal(code.category, 'coding')
+    assert.match(code.safeSummary, /写代码/)
+
+    // Own DSH window is flagged as isSelfWindow (not spammed into live chat runtime context)
+    const selfWin = sanitizeForegroundActivity('DeepSeek Harness', 'DeepSeek Harness')
+    assert.equal(selfWin.isSelfWindow, true)
+
+    // Opt-in verification in buildCompanionRuntimeContext
+    const now = new Date('2026-12-18T08:30:00Z')
+    __setMockPresenceSampleForTest({
+      processName: 'msedge',
+      title: '轻松音乐电台 - 哔哩哔哩 - Microsoft Edge',
+      updatedAtMs: now.getTime(),
+    })
+
+    // Disabled by default -> never injected
+    const rtOff = buildCompanionRuntimeContext(ws, 'linxi', { now })
+    assert.doesNotMatch(rtOff, /余光留意到/)
+
+    // Enabled -> injected cleanly
+    updateWakeupConfig(ws, 'linxi', { presenceEnabled: true })
+    assert.ok(getFilteredCachedPresence({ nowMs: now.getTime() }))
+    const rtOn = buildCompanionRuntimeContext(ws, 'linxi', { now })
+    assert.match(rtOn, /余光留意到/)
+    assert.match(rtOn, /刷 B 站/)
+  } finally {
+    __setMockPresenceSampleForTest(null)
     fs.rmSync(ws, { recursive: true, force: true })
   }
 })

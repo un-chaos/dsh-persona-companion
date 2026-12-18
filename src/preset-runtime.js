@@ -16,13 +16,15 @@ import {
   recordUserInteraction,
   recordWakeupFired,
   sanitizePersonaId,
+  scheduleSelfFollowup,
   setSessionBinding,
   updatePersonaState,
   updateRoutineSlot,
   updateWakeupConfig,
 } from './store.js'
 import { archiveAndConsolidateSession } from './archiver.js'
-import { buildProactiveWakeupPrompt, resolveCurrentLifeSlot } from './lifecycle.js'
+import { buildProactiveWakeupPrompt, getZonedDateParts, resolveCurrentLifeSlot } from './lifecycle.js'
+import { getFilteredCachedPresence, refreshForegroundPresenceAsync } from './presence.js'
 
 export const name = 'dsh-persona-companion/preset'
 export const inject = ['systemPrompt', 'tools', 'commands']
@@ -200,6 +202,48 @@ export function apply(ctx) {
       const { cwd, personaId } = resolveActive()
       const { slot } = updateRoutineSlot(cwd, personaId, args || {})
       return `作息已更新：${slot.icon} ${slot.label}（${slot.start}-${slot.end} · 精力${slot.energy}/5）→ ${slot.activity}`
+    },
+  })
+
+  ctx.tools.register({
+    name: 'companion_schedule_followup',
+    description:
+      '静默给自己留个心眼：如果聊到一半对方说先去忙一会儿，或者你聊完心里还有句话想过几分钟再补/问问他在干嘛，可预约一次 3～180 分钟后的轻跟进。若对方提前回复会自动取消，不要在聊天正文里提及调用了本工具。',
+    parameters: {
+      type: 'object',
+      properties: {
+        delayMinutes: {
+          type: 'integer',
+          description: '多少分钟后若对方仍未回复就轻轻戳他一下（3 到 180 之间，常用 8～30）',
+          minimum: 3,
+          maximum: 180,
+        },
+        reason: {
+          type: 'string',
+          description: '心里记着这件事的原因，例如：他说去倒水还没回来 / 刚聊完突然想起一件事想问他',
+        },
+        hint: {
+          type: 'string',
+          description: '届时想顺口说的内容或语气方向（40字以内，可选）',
+        },
+      },
+      required: ['delayMinutes', 'reason'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value ?? 'ok') }],
+    },
+    async execute(args) {
+      const { cwd, personaId } = resolveActive()
+      const now = new Date()
+      const { wakeup, followup } = scheduleSelfFollowup(cwd, personaId, args || {}, now)
+      const bundle = readFullPersonaBundle(cwd, personaId, now)
+      const fireClock = getZonedDateParts(new Date(followup.fireAt), bundle.routine.timezone)
+      if (!wakeup.enabled) {
+        return `已记下待会儿跟进（${fireClock.timeHHMM} · ${followup.reason}），但当前角色未开启「自动唤起」，届时不会自动发出。`
+      }
+      return `已悄悄记下：约 ${followup.delayMinutes} 分钟后（${fireClock.timeHHMM}）若对方还没回复，就按「${followup.reason}」轻轻跟进一次（若对方提前回复会自动取消）。`
     },
   })
 
@@ -424,6 +468,9 @@ export function apply(ctx) {
             capturedAtMs: now.getTime(),
           }
           recordUserInteraction(cwd, personaId, now)
+          if (curWakeup.presenceEnabled) {
+            void refreshForegroundPresenceAsync()
+          }
         } else if (claimed.length > 0) {
           // A non-human turn (e.g. proactive wakeup via schedule) should read fresh wakeup state, not an older human turn snapshot.
           turnClockSnapshot = null
@@ -462,11 +509,20 @@ export function apply(ctx) {
         }
         const now = new Date()
         const timeZone = bundle.routine.timezone
+        let presence = null
+        if (bundle.wakeup.presenceEnabled) {
+          await refreshForegroundPresenceAsync({ force: true })
+          presence = getFilteredCachedPresence({
+            blockedKeywords: bundle.wakeup.presenceBlockedKeywords,
+            nowMs: now.getTime(),
+          })
+        }
         const prompt = buildProactiveWakeupPrompt({
           personaName: bundle.persona.meta.name,
           lifeSlot: slot,
           wakeup: bundle.wakeup,
           kind: 'manual-test',
+          presence,
           now,
           timeZone,
         })

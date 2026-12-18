@@ -206,10 +206,11 @@ window.__ModuleLoader__.load({
 
       if (!active || !bundle) return null
 
-      const { persona, state, clock, routine, wakeup, relationship, coreMemory, episodes, archives, personas } = bundle
+      const { persona, state, clock, presence, routine, wakeup, relationship, coreMemory, episodes, archives, personas } = bundle
       const lifeSlot = state.lifeSlot || {}
       const wakeupCfg = wakeup || {}
       const liveClock = clock || {}
+      const livePresence = presence || null
 
       const TIMEZONE_OPTIONS = [
         ['Asia/Shanghai', '北京时间 (Asia/Shanghai)'],
@@ -596,6 +597,170 @@ window.__ModuleLoader__.load({
                   'div',
                   { style: { ...styles.muted, marginTop: '5px', fontSize: '10.5px' } },
                   `免打扰 ${wakeupCfg.quietStart || '00:30'}-${wakeupCfg.quietEnd || '08:30'} · 闲置 ${wakeupCfg.idleMinutes || 180} 分钟试探 · 连续未回 ${wakeupCfg.unansweredCount || 0}/${wakeupCfg.maxUnanswered || 2}`,
+                ),
+                wakeupCfg.pendingFollowup
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          ...styles.row,
+                          marginTop: '6px',
+                          padding: '5px 7px',
+                          borderRadius: '7px',
+                          background: 'rgba(107,75,138,0.1)',
+                          fontSize: '10.5px',
+                        },
+                      },
+                      h(
+                        'span',
+                        null,
+                        `💭 已记下稍后跟进：${wakeupCfg.pendingFollowup.reason || '待会儿再问一句'}（约 ${wakeupCfg.pendingFollowup.delayMinutes} 分钟）`,
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: busy,
+                          style: { ...styles.btn(false), padding: '1px 6px', fontSize: '10px', flexShrink: 0 },
+                          onClick: () => handleUpdateWakeup({ pendingFollowup: null }, '已取消待发跟进'),
+                        },
+                        '取消',
+                      ),
+                    )
+                  : null,
+                h(
+                  'div',
+                  {
+                    style: {
+                      marginTop: '8px',
+                      paddingTop: '7px',
+                      borderTop: '1px dashed rgba(128,128,128,0.22)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: styles.row },
+                    h('span', { style: { fontSize: '11px', fontWeight: 600 } }, '聊后短时轻追问'),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy,
+                        style: { ...styles.btn(Boolean(wakeupCfg.shortFollowupEnabled)), padding: '2px 7px', fontSize: '10px' },
+                        onClick: () =>
+                          handleUpdateWakeup(
+                            { shortFollowupEnabled: !wakeupCfg.shortFollowupEnabled },
+                            wakeupCfg.shortFollowupEnabled ? '已关闭聊后轻追问' : '已开启聊后短时轻追问',
+                          ),
+                      },
+                      wakeupCfg.shortFollowupEnabled ? '已开启' : '未开启',
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '5px' } },
+                    h(
+                      'label',
+                      { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10px' } },
+                      '最短(分)',
+                      h('input', {
+                        type: 'number',
+                        min: 3,
+                        max: 120,
+                        style: styles.input,
+                        defaultValue: wakeupCfg.shortFollowupMinMinutes || 12,
+                        onBlur: (e) => {
+                          const v = Number(e.target.value)
+                          if (v >= 3 && v !== wakeupCfg.shortFollowupMinMinutes) {
+                            handleUpdateWakeup({ shortFollowupMinMinutes: v })
+                          }
+                        },
+                      }),
+                    ),
+                    h(
+                      'label',
+                      { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10px' } },
+                      '最长(分)',
+                      h('input', {
+                        type: 'number',
+                        min: 3,
+                        max: 180,
+                        style: styles.input,
+                        defaultValue: wakeupCfg.shortFollowupMaxMinutes || 25,
+                        onBlur: (e) => {
+                          const v = Number(e.target.value)
+                          if (v >= 3 && v !== wakeupCfg.shortFollowupMaxMinutes) {
+                            handleUpdateWakeup({ shortFollowupMaxMinutes: v })
+                          }
+                        },
+                      }),
+                    ),
+                    h(
+                      'label',
+                      { style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '10px' } },
+                      '概率(%)',
+                      h('input', {
+                        type: 'number',
+                        min: 10,
+                        max: 100,
+                        style: styles.input,
+                        defaultValue: Math.round((wakeupCfg.shortFollowupChance ?? 0.65) * 100),
+                        onBlur: (e) => {
+                          const pct = Number(e.target.value)
+                          if (pct >= 10 && pct <= 100) {
+                            handleUpdateWakeup({ shortFollowupChance: pct / 100 })
+                          }
+                        },
+                      }),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { style: { ...styles.row, marginTop: '4px' } },
+                    h('span', { style: { fontSize: '11px', fontWeight: 600 } }, '轻量前台窗口感知（纯本地）'),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy,
+                        style: { ...styles.btn(Boolean(wakeupCfg.presenceEnabled)), padding: '2px 7px', fontSize: '10px' },
+                        onClick: () =>
+                          handleUpdateWakeup(
+                            { presenceEnabled: !wakeupCfg.presenceEnabled },
+                            wakeupCfg.presenceEnabled ? '已关闭前台窗口感知' : '已开启轻量前台窗口感知（内置隐私过滤）',
+                          ),
+                      },
+                      wakeupCfg.presenceEnabled ? '已开启' : '未开启',
+                    ),
+                  ),
+                  wakeupCfg.presenceEnabled
+                    ? h(
+                        'div',
+                        { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                        h(
+                          'div',
+                          { style: { ...styles.muted, fontSize: '10px' } },
+                          livePresence && livePresence.safeSummary
+                            ? `当前感知：${livePresence.safeSummary}`
+                            : '当前感知：待采样或已触发隐私屏蔽',
+                        ),
+                        h('input', {
+                          style: { ...styles.input, fontSize: '10.5px' },
+                          placeholder: '自定义隐私屏蔽词（逗号分隔，已内置银行/密码/无痕等）',
+                          defaultValue: (wakeupCfg.presenceBlockedKeywords || []).join(', '),
+                          onBlur: (e) => {
+                            const list = e.target.value
+                              .split(/[,，\s]+/)
+                              .map((s) => s.trim())
+                              .filter(Boolean)
+                            handleUpdateWakeup({ presenceBlockedKeywords: list }, '隐私屏蔽词已保存')
+                          },
+                        }),
+                      )
+                    : null,
                 ),
                 h(
                   'div',
