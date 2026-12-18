@@ -9,6 +9,7 @@ import {
   loadBindings,
   readArchive,
   readFullPersonaBundle,
+  readRoutine,
   readWakeupConfig,
   recordWakeupFired,
   sanitizePersonaId,
@@ -145,15 +146,18 @@ export function apply(root) {
         for (const [sessionId, binding] of Object.entries(bindings)) {
           if (!binding || binding.mode !== 'companion' || !binding.cwd || !binding.personaId) continue
           let wakeup
+          let routine
           try {
             wakeup = readWakeupConfig(binding.cwd, binding.personaId)
+            routine = readRoutine(binding.cwd, binding.personaId)
           } catch {
             continue
           }
-          const decision = evaluateWakeupEligibility(wakeup, now)
+          const timeZone = routine?.timezone
+          const decision = evaluateWakeupEligibility(wakeup, now, timeZone)
           if (!decision.shouldWake) continue
 
-          const bundle = readFullPersonaBundle(binding.cwd, binding.personaId)
+          const bundle = readFullPersonaBundle(binding.cwd, binding.personaId, now)
           const lifeSlot = resolveCurrentLifeSlot(bundle.routine, now)
           const prompt = buildProactiveWakeupPrompt({
             personaName: bundle.persona.meta.name,
@@ -161,13 +165,15 @@ export function apply(root) {
             wakeup,
             kind: decision.kind,
             beat: decision.beat,
+            now,
+            timeZone: bundle.routine.timezone,
           })
 
           // Record before scheduling so a rapid re-tick never double-fires
           recordWakeupFired(
             binding.cwd,
             binding.personaId,
-            { beatId: decision.beat?.id || null, countAsUnanswered: true },
+            { beatId: decision.beat?.id || null, countAsUnanswered: true, timeZone: bundle.routine.timezone },
             now,
           )
           try {
@@ -302,13 +308,16 @@ export function apply(root) {
             if (!schedule || typeof schedule.create !== 'function') {
               return sendJson(res, 503, { error: 'DSH 定时调度服务（schedule）当前不可用' })
             }
-            const bundle = readFullPersonaBundle(cwd, personaId)
-            const lifeSlot = resolveCurrentLifeSlot(bundle.routine)
+            const now = new Date()
+            const bundle = readFullPersonaBundle(cwd, personaId, now)
+            const lifeSlot = resolveCurrentLifeSlot(bundle.routine, now)
             const prompt = buildProactiveWakeupPrompt({
               personaName: bundle.persona.meta.name,
               lifeSlot,
               wakeup: bundle.wakeup,
               kind: 'manual-test',
+              now,
+              timeZone: bundle.routine.timezone,
             })
             await schedule.create(
               {
@@ -319,7 +328,7 @@ export function apply(root) {
               },
               sessionId,
             )
-            recordWakeupFired(cwd, personaId, { countAsUnanswered: false })
+            recordWakeupFired(cwd, personaId, { countAsUnanswered: false, timeZone: bundle.routine.timezone }, now)
             return sendJson(res, 200, { ok: true, bundle: readFullPersonaBundle(cwd, personaId) })
           }
 

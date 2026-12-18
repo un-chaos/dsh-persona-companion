@@ -4,6 +4,7 @@ import {
   addEpisode,
   appendCoreMemory,
   appendRelationshipMilestone,
+  buildCompanionRuntimeContext,
   buildCompanionSystemPrompt,
   ensureWorkspaceCompanion,
   getSessionBinding,
@@ -45,6 +46,28 @@ export function apply(ctx) {
   let activeSession = null
   let activeCwd = null
   let activePersonaId = null
+  // Snapshot captured when a genuine human message arrives in `agent/pre-step`,
+  // so `systemPrompt.context` sees the true gap BEFORE `recordUserInteraction` updates lastUserMessageAt.
+  let turnClockSnapshot = null
+
+  function findLastHumanMessageTimeFromSession(session) {
+    if (!session) return null
+    try {
+      const evs =
+        typeof session.snapshotEvents === 'function'
+          ? session.snapshotEvents()
+          : typeof session.events === 'function'
+            ? Array.from(session.events())
+            : []
+      for (let i = evs.length - 1; i >= 0; i--) {
+        const ev = evs[i]
+        if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user' && ev.time) {
+          return new Date(ev.time).toISOString()
+        }
+      }
+    } catch {}
+    return null
+  }
 
   function resolveActive(session) {
     if (session) activeSession = session
@@ -65,7 +88,9 @@ export function apply(ctx) {
     return { session: sess, cwd, personaId: ensured.personaId }
   }
 
-  // 1. Exclusive, dynamic, isolated system prompt (`complete: true`, no {{var}} crash risk)
+  // 1. Exclusive, cache-stable isolated system prompt (`complete: true`, no {{var}} crash risk).
+  // Volatile real-time clock & live mood/slot are injected separately via `systemPrompt.context({ required: true })`
+  // so DSH preserves prefix KV-cache instead of re-admitting the full system prompt every minute.
   const prefixOrder =
     typeof ctx.systemPrompt?.getSectionOrder === 'function'
       ? ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
@@ -78,12 +103,43 @@ export function apply(ctx) {
     interpolate: false,
     text: (assembleCtx) => {
       const { cwd, personaId } = resolveActive(assembleCtx?.session)
-      return buildCompanionSystemPrompt(cwd, personaId)
+      return buildCompanionSystemPrompt(cwd, personaId, { includeLiveState: false })
     },
   })
 
   if (typeof ctx.systemPrompt?.suppressRuntimeContext === 'function') {
     ctx.systemPrompt.suppressRuntimeContext()
+  }
+
+  // 1b. Per-turn real-time clock, circadian slot, live mood & genuine conversation gap
+  // (`required: true` survives `suppressRuntimeContext()`, refreshed before every model attempt).
+  if (typeof ctx.systemPrompt?.context === 'function') {
+    ctx.systemPrompt.context({
+      name: 'companion:realtime',
+      order: 10,
+      required: true,
+      interpolate: false,
+      text: (assembleCtx) => {
+        const { session, cwd, personaId } = resolveActive(assembleCtx?.session)
+        const now = new Date()
+        const snap =
+          turnClockSnapshot &&
+          turnClockSnapshot.cwd === cwd &&
+          turnClockSnapshot.personaId === personaId &&
+          now.getTime() - turnClockSnapshot.capturedAtMs < 10 * 60_000
+            ? turnClockSnapshot
+            : null
+        const prevTs =
+          snap !== null
+            ? snap.previousUserMessageAt
+            : readWakeupConfig(cwd, personaId).lastUserMessageAt || findLastHumanMessageTimeFromSession(session)
+        return buildCompanionRuntimeContext(cwd, personaId, {
+          now,
+          previousUserMessageAt: prevTs,
+          unansweredBeforeReply: snap !== null ? snap.unansweredBeforeReply : undefined,
+        })
+      },
+    })
   }
 
   // 2. Register companion tools (pure duck-typed official ToolDefinition contract)
@@ -344,24 +400,35 @@ export function apply(ctx) {
     })
   }
 
-  // 4. Keep session binding refreshed & reset unanswered proactive count on real human messages
+  // 4. Track genuine human messages on `agent/pre-step`:
+  // Note: DSH `agent-loop` dispatches `{ messages, turn, step, signal, modelSelection }` (without `session`).
+  // `activeSession` / `activeCwd` / `activePersonaId` are already bound during `systemPrompt.assemble` right before `agent/pre-step`.
   if (typeof ctx.on === 'function') {
     ctx.on('agent/pre-step', (payload, next) => {
-      if (payload?.session) {
-        const { cwd, personaId } = resolveActive(payload.session)
-        try {
-          const evs = typeof payload.session.events === 'function' ? Array.from(payload.session.events()) : []
-          for (let i = evs.length - 1; i >= Math.max(0, evs.length - 6); i--) {
-            const ev = evs[i]
-            if (ev?.type === 'user/message') {
-              if (ev.data?.source?.kind === 'user') {
-                recordUserInteraction(cwd, personaId)
-              }
-              break
-            }
+      try {
+        const claimed = Array.isArray(payload?.messages) ? payload.messages : []
+        const hasHumanMessage = claimed.some((m) => m?.source?.kind === 'user')
+        if (hasHumanMessage) {
+          const { session, cwd, personaId } = resolveActive(payload?.session)
+          const now = new Date()
+          const curWakeup = readWakeupConfig(cwd, personaId)
+          // Snapshot previous interaction timestamp & unanswered wakeup count BEFORE updating wakeup.json,
+          // so `companion:realtime` context in `step()` sees the true elapsed gap!
+          const prevTs = curWakeup.lastUserMessageAt || findLastHumanMessageTimeFromSession(session)
+          turnClockSnapshot = {
+            turn: payload?.turn ?? null,
+            cwd,
+            personaId,
+            previousUserMessageAt: prevTs,
+            unansweredBeforeReply: Number(curWakeup.unansweredCount) || 0,
+            capturedAtMs: now.getTime(),
           }
-        } catch {}
-      }
+          recordUserInteraction(cwd, personaId, now)
+        } else if (claimed.length > 0) {
+          // A non-human turn (e.g. proactive wakeup via schedule) should read fresh wakeup state, not an older human turn snapshot.
+          turnClockSnapshot = null
+        }
+      } catch {}
       return typeof next === 'function' ? next() : { kind: 'continue' }
     })
   }
@@ -393,11 +460,15 @@ export function apply(ctx) {
         if (!schedule || typeof schedule.create !== 'function' || !agent?.session?.id) {
           return { kind: 'error', text: '当前环境未挂载 DSH 定时调度服务（ctx.schedule），无法投递主动唤起。' }
         }
+        const now = new Date()
+        const timeZone = bundle.routine.timezone
         const prompt = buildProactiveWakeupPrompt({
           personaName: bundle.persona.meta.name,
           lifeSlot: slot,
           wakeup: bundle.wakeup,
           kind: 'manual-test',
+          now,
+          timeZone,
         })
         await schedule.create(
           {
@@ -408,7 +479,7 @@ export function apply(ctx) {
           },
           agent.session.id,
         )
-        recordWakeupFired(cwd, personaId, { countAsUnanswered: false })
+        recordWakeupFired(cwd, personaId, { countAsUnanswered: false, timeZone }, now)
         return { kind: 'success', text: `已向 DSH 调度器投递一次主动唤起，约 1 秒后「${bundle.persona.meta.name}」会主动来找你！` }
       }
 
@@ -416,6 +487,7 @@ export function apply(ctx) {
       return {
         kind: 'success',
         text:
+          `当前时间：${bundle.clock.formatted}\n` +
           `当前生活周期：${slot.icon} ${slot.label}（${slot.start}-${slot.end} · 精力 ${slot.energy}/5）\n` +
           `此刻作息：${slot.activity}\n` +
           `自动唤起：${cfg.enabled ? '已开启' : '已关闭'} | 免打扰：${cfg.quietStart}-${cfg.quietEnd} | 闲置阈值：${cfg.idleMinutes} 分钟 | 连续未回：${cfg.unansweredCount}/${cfg.maxUnanswered}\n` +

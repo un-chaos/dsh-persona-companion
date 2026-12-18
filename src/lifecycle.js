@@ -115,20 +115,171 @@ export function parseHHMM(str) {
   return hh * 60 + mm
 }
 
-export function getLocalMinutesOfDay(date = new Date()) {
+const WEEKDAY_ZH = {
+  Sun: '周日',
+  Mon: '周一',
+  Tue: '周二',
+  Wed: '周三',
+  Thu: '周四',
+  Fri: '周五',
+  Sat: '周六',
+}
+
+const TIMEZONE_LABELS = {
+  'Asia/Shanghai': '北京时间',
+  'Asia/Chongqing': '北京时间',
+  'Asia/Hong_Kong': '香港时间',
+  'Asia/Taipei': '台北时间',
+  'Asia/Tokyo': '东京时间',
+  'Asia/Seoul': '首尔时间',
+  'Asia/Singapore': '新加坡时间',
+  'America/Los_Angeles': '美西时间',
+  'America/New_York': '美东时间',
+  'Europe/London': '伦敦时间',
+  UTC: 'UTC',
+}
+
+/** Validate an IANA time zone string, falling back to system local time zone. */
+export function normalizeTimeZone(tz) {
+  const candidate = String(tz || '').trim()
+  if (candidate) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0))
+      return candidate
+    } catch {}
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+}
+
+export function formatTimeZoneLabel(tz) {
+  const norm = normalizeTimeZone(tz)
+  return TIMEZONE_LABELS[norm] || norm
+}
+
+function resolveDayPeriodZh(hour) {
+  if (hour < 5) return '凌晨'
+  if (hour < 8) return '清晨'
+  if (hour < 11) return '上午'
+  if (hour < 13) return '中午'
+  if (hour < 17) return '下午'
+  if (hour < 19) return '傍晚'
+  if (hour < 23) return '晚上'
+  return '深夜'
+}
+
+/** Extract exact calendar & clock components for `date` in `timeZone` (zero dependencies). */
+export function getZonedDateParts(date = new Date(), timeZone) {
+  const d = date instanceof Date ? date : new Date(date)
+  const tz = normalizeTimeZone(timeZone)
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'short',
+    hourCycle: 'h23',
+  }).formatToParts(d)
+
+  const map = {}
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value
+  }
+
+  const year = Number(map.year) || d.getFullYear()
+  const month = Number(map.month) || d.getMonth() + 1
+  const day = Number(map.day) || d.getDate()
+  let hour = Number(map.hour)
+  if (!Number.isFinite(hour) || hour === 24) hour = 0
+  const minute = Number(map.minute) || 0
+  const weekdayShort = map.weekday || 'Mon'
+  const weekdayZh = WEEKDAY_ZH[weekdayShort] || weekdayShort
+  const isWeekend = weekdayShort === 'Sat' || weekdayShort === 'Sun'
+  const dateKey = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  const timeHHMM = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+  const dayPeriodZh = resolveDayPeriodZh(hour)
+  const timeZoneLabel = formatTimeZoneLabel(tz)
+  const weekendTag = isWeekend ? ' · 周末' : ''
+
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    minutesOfDay: hour * 60 + minute,
+    weekdayShort,
+    weekdayZh,
+    isWeekend,
+    dateKey,
+    timeHHMM,
+    dayPeriodZh,
+    timeZone: tz,
+    timeZoneLabel,
+    formatted: `${dateKey}（${weekdayZh}${weekendTag}）${timeHHMM}（${timeZoneLabel} · ${dayPeriodZh}）`,
+  }
+}
+
+export function getLocalMinutesOfDay(date = new Date(), timeZone) {
+  if (timeZone) return getZonedDateParts(date, timeZone).minutesOfDay
   return date.getHours() * 60 + date.getMinutes()
 }
 
-export function getLocalDateKey(date = new Date()) {
+export function getLocalDateKey(date = new Date(), timeZone) {
+  if (timeZone) return getZonedDateParts(date, timeZone).dateKey
   const y = date.getFullYear()
   const m = String(date.getMonth() + 1).padStart(2, '0')
   const d = String(date.getDate()).padStart(2, '0')
   return `${y}-${m}-${d}`
 }
 
+/** Natural Chinese description of the time gap since a previous interaction timestamp. */
+export function describeTimeGap(prevIso, now = new Date(), timeZone) {
+  if (!prevIso) return '这是当前记录下的首次对话'
+  const prevMs = typeof prevIso === 'number' ? prevIso : Date.parse(prevIso)
+  if (!Number.isFinite(prevMs)) return '这是当前记录下的首次对话'
+
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const diffMs = Math.max(0, nowDate.getTime() - prevMs)
+  const diffMin = Math.floor(diffMs / 60_000)
+  const prevParts = getZonedDateParts(new Date(prevMs), timeZone)
+  const nowParts = getZonedDateParts(nowDate, timeZone)
+
+  const prevUtcDay = Date.UTC(prevParts.year, prevParts.month - 1, prevParts.day)
+  const nowUtcDay = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day)
+  const dayDiff = Math.round((nowUtcDay - prevUtcDay) / 86_400_000)
+
+  if (diffMin < 1) {
+    return '刚刚（不到 1 分钟前）'
+  }
+  if (diffMin < 60) {
+    const crossHint = dayDiff >= 1 ? `，已跨过零点进入新的一天（上次：昨天 ${prevParts.timeHHMM}）` : `（上次：今天 ${prevParts.timeHHMM}）`
+    return `${diffMin} 分钟前${crossHint}`
+  }
+
+  const hours = Math.floor(diffMin / 60)
+  const remMin = diffMin % 60
+  const hourDesc = remMin >= 10 && hours < 12 ? `约 ${hours} 小时 ${remMin} 分钟` : `约 ${hours} 小时`
+
+  if (dayDiff <= 0) {
+    return `${hourDesc}前（上次：今天 ${prevParts.timeHHMM}）`
+  }
+  if (dayDiff === 1) {
+    if (hours >= 4) {
+      return `隔了一夜，距上次互动${hourDesc}（上次：昨天 ${prevParts.timeHHMM}）`
+    }
+    return `跨过零点，距上次互动${hourDesc}（上次：昨天 ${prevParts.timeHHMM}）`
+  }
+  if (dayDiff === 2) {
+    return `距上次互动已隔 2 天（上次：前天 ${prevParts.timeHHMM}）`
+  }
+  return `距上次互动已过 ${dayDiff} 天（上次：${prevParts.dateKey} ${prevParts.timeHHMM}）`
+}
+
 /** Check whether local time falls inside [quietStart, quietEnd), supporting overnight wrap. */
-export function isInQuietHours(quietStart, quietEnd, now = new Date()) {
-  const cur = getLocalMinutesOfDay(now)
+export function isInQuietHours(quietStart, quietEnd, now = new Date(), timeZone) {
+  const cur = getLocalMinutesOfDay(now, timeZone)
   const s = parseHHMM(quietStart)
   const e = parseHHMM(quietEnd)
   if (s === e) return false
@@ -139,7 +290,7 @@ export function isInQuietHours(quietStart, quietEnd, now = new Date()) {
 /** Resolve the currently active Life Cycle slot from routine.json for `now`. */
 export function resolveCurrentLifeSlot(routine, now = new Date()) {
   const slots = Array.isArray(routine?.slots) && routine.slots.length ? routine.slots : DEFAULT_ROUTINE.slots
-  const cur = getLocalMinutesOfDay(now)
+  const cur = getLocalMinutesOfDay(now, routine?.timezone)
   for (const slot of slots) {
     const s = parseHHMM(slot.start)
     const e = parseHHMM(slot.end)
@@ -176,12 +327,12 @@ export function blendStateWithLifeCycle(effectiveState, routine, now = new Date(
  * Pure, zero-token eligibility check for proactive wake-up.
  * Returns `{ shouldWake: boolean, kind?: 'daily-beat' | 'idle-checkin', beat?, reason }`.
  */
-export function evaluateWakeupEligibility(wakeupConfig, now = new Date()) {
+export function evaluateWakeupEligibility(wakeupConfig, now = new Date(), timeZone) {
   const cfg = { ...DEFAULT_WAKEUP, ...(wakeupConfig || {}) }
   if (!cfg.enabled) {
     return { shouldWake: false, reason: 'disabled' }
   }
-  if (isInQuietHours(cfg.quietStart, cfg.quietEnd, now)) {
+  if (isInQuietHours(cfg.quietStart, cfg.quietEnd, now, timeZone)) {
     return { shouldWake: false, reason: 'quiet-hours' }
   }
 
@@ -202,9 +353,9 @@ export function evaluateWakeupEligibility(wakeupConfig, now = new Date()) {
   const idleSinceUserMin = lastUserMs ? (nowMs - lastUserMs) / 60_000 : Infinity
 
   // 1. Check daily rhythm beats (within a 20-minute window after beat time, once per date)
-  const today = getLocalDateKey(now)
+  const today = getLocalDateKey(now, timeZone)
   const firedToday = Array.isArray(cfg.firedBeatsByDate?.[today]) ? cfg.firedBeatsByDate[today] : []
-  const curMin = getLocalMinutesOfDay(now)
+  const curMin = getLocalMinutesOfDay(now, timeZone)
 
   for (const beat of cfg.dailyBeats || []) {
     if (!beat.enabled || firedToday.includes(beat.id)) continue
@@ -228,9 +379,11 @@ export function evaluateWakeupEligibility(wakeupConfig, now = new Date()) {
 }
 
 /** Build the subtle internal wake-up instruction delivered via DSH Schedule into the companion session. */
-export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind, beat }) {
+export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind, beat, now = new Date(), timeZone }) {
   const unanswered = Number(wakeup?.unansweredCount) || 0
-  const timeStr = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const clock = getZonedDateParts(now, timeZone)
+  const timeStr = clock.formatted
+  const gapStr = wakeup?.lastUserMessageAt ? describeTimeGap(wakeup.lastUserMessageAt, now, timeZone) : ''
   const waitHint =
     unanswered > 0
       ? `（你之前已经主动冒泡过 ${unanswered} 次他还没回，这次语气更克制、带一点点小委屈或嘴硬，发完这一句就安静等他）`
@@ -239,7 +392,7 @@ export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind
   if (kind === 'daily-beat' && beat) {
     return (
       `[生活节律自动唤起 · ${beat.label} · ${timeStr}]\n` +
-      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}\n` +
       `请完全以${personaName}的口吻，自然地主动给对方发 1～2 句短消息打个招呼或随口念叨一句。${waitHint}\n` +
       `不要提及“定时任务”“自动唤起”“系统指令”等任何元词汇，顺手可用 companion_update_status 更新此刻状态。`
     )
@@ -248,14 +401,14 @@ export function buildProactiveWakeupPrompt({ personaName, lifeSlot, wakeup, kind
   if (kind === 'manual-test') {
     return (
       `[主动唤起演示 · ${timeStr}]\n` +
-      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+      `现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。${gapStr ? `距上次对话：${gapStr}。` : ''}\n` +
       `请完全以${personaName}的口吻，假装你突然想起他，自然地主动发 1～2 句短消息戳他一下，并顺手用 companion_update_status 更新右侧栏状态。不要提及任何系统或测试字眼。`
     )
   }
 
   return (
     `[久未互动自动唤起 · ${timeStr}]\n` +
-    `对方已经好一阵子没来找你说话了。现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
+    `对方已经好一阵子没来找你说话了（${gapStr || '已有一段时间未互动'}）。现在是你的「${lifeSlot.label}」时段（精力 ${lifeSlot.energy}/5，此刻正在：${lifeSlot.activity}）。\n` +
     `请完全以${personaName}的口吻，自然地主动发 1～2 句短消息试探/念叨他一下。${waitHint}\n` +
     `不要提及“定时任务”“自动唤起”等系统词，顺手可用 companion_update_status 更新此刻状态。`
   )

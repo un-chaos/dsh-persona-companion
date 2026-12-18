@@ -14,7 +14,10 @@ import {
   DEFAULT_ROUTINE,
   DEFAULT_WAKEUP,
   blendStateWithLifeCycle,
+  describeTimeGap,
   getLocalDateKey,
+  getZonedDateParts,
+  normalizeTimeZone,
 } from './lifecycle.js'
 
 export const COMPANION_DIR = '.companion'
@@ -615,12 +618,13 @@ export function recordUserInteraction(workspaceCwd, personaId, now = new Date())
   const files = ensurePersonaFiles(workspaceCwd, personaId)
   const cur = readWakeupConfig(workspaceCwd, personaId)
   const iso = now.toISOString()
-  // Avoid redundant disk writes within 30s if already reset
-  if (cur.unansweredCount === 0 && cur.lastUserMessageAt && now.getTime() - Date.parse(cur.lastUserMessageAt) < 30_000) {
+  // Avoid redundant disk writes within 10s if already reset
+  if (cur.unansweredCount === 0 && cur.lastUserMessageAt && now.getTime() - Date.parse(cur.lastUserMessageAt) < 10_000) {
     return cur
   }
   const next = {
     ...cur,
+    previousUserMessageAt: cur.lastUserMessageAt || cur.previousUserMessageAt || null,
     lastUserMessageAt: iso,
     unansweredCount: 0,
   }
@@ -628,10 +632,16 @@ export function recordUserInteraction(workspaceCwd, personaId, now = new Date())
   return next
 }
 
-export function recordWakeupFired(workspaceCwd, personaId, { beatId = null, countAsUnanswered = true } = {}, now = new Date()) {
+export function recordWakeupFired(
+  workspaceCwd,
+  personaId,
+  { beatId = null, countAsUnanswered = true, timeZone = null } = {},
+  now = new Date(),
+) {
   const files = ensurePersonaFiles(workspaceCwd, personaId)
   const cur = readWakeupConfig(workspaceCwd, personaId)
-  const today = getLocalDateKey(now)
+  const tz = timeZone || readRoutine(workspaceCwd, personaId).timezone
+  const today = getLocalDateKey(now, tz)
   const firedMap = { ...(cur.firedBeatsByDate || {}) }
   // Prune date keys older than 7 days
   for (const k of Object.keys(firedMap)) {
@@ -671,18 +681,25 @@ export function saveRecentHandoff(workspaceCwd, personaId, content) {
   return text
 }
 
-export function readFullPersonaBundle(workspaceCwd, personaId) {
+export function readFullPersonaBundle(workspaceCwd, personaId, now = new Date()) {
   const { config, personaId: resolvedId } = ensureWorkspaceCompanion(workspaceCwd, personaId)
   const files = ensurePersonaFiles(workspaceCwd, resolvedId)
   const personaRaw = fs.readFileSync(files.personaPath, 'utf8')
   const persona = parsePersonaMarkdown(personaRaw, resolvedId)
   const routine = readRoutine(workspaceCwd, resolvedId)
+  const tz = normalizeTimeZone(routine.timezone)
   const wakeup = readWakeupConfig(workspaceCwd, resolvedId)
-  const rawState = computeEffectiveState(readJsonSafe(files.statePath, createInitialState()))
-  const state = blendStateWithLifeCycle(rawState, routine)
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const rawState = computeEffectiveState(readJsonSafe(files.statePath, createInitialState()), nowDate.getTime())
+  const state = blendStateWithLifeCycle(rawState, routine, nowDate)
+  const clock = {
+    ...getZonedDateParts(nowDate, tz),
+    lastUserMessageAt: wakeup.lastUserMessageAt || null,
+    lastUserGapText: describeTimeGap(wakeup.lastUserMessageAt, nowDate, tz),
+  }
   const relationship = fs.readFileSync(files.relPath, 'utf8')
   const coreMemory = fs.readFileSync(files.corePath, 'utf8')
-  const episodes = readEpisodes(workspaceCwd, resolvedId, config)
+  const episodes = readEpisodes(workspaceCwd, resolvedId, config, nowDate.getTime())
   const archives = listArchives(workspaceCwd, resolvedId)
   const sharedPath = path.join(getCompanionRoot(workspaceCwd), 'shared', 'about_user.md')
   const sharedUser = fs.existsSync(sharedPath) ? fs.readFileSync(sharedPath, 'utf8') : ''
@@ -693,7 +710,8 @@ export function readFullPersonaBundle(workspaceCwd, personaId) {
     config,
     persona,
     state,
-    routine,
+    clock,
+    routine: { ...routine, timezone: tz },
     wakeup,
     relationship,
     coreMemory,
@@ -761,10 +779,56 @@ export function setSessionBinding(sessionId, binding) {
   writeFileAtomicSync(getBindingsFile(), JSON.stringify(all, null, 2) + '\n')
 }
 
+/**
+ * Build the compact, per-turn real-time clock & live-state context.
+ * Registered via DSH `ctx.systemPrompt.context({ required: true })` so the model always
+ * perceives exact local time, weekday, circadian slot, and real conversation gap WITHOUT
+ * rewriting the cached static system prompt every minute.
+ */
+export function buildCompanionRuntimeContext(
+  workspaceCwd,
+  personaId,
+  { now = new Date(), previousUserMessageAt = undefined, unansweredBeforeReply = undefined } = {},
+) {
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const bundle = readFullPersonaBundle(workspaceCwd, personaId, nowDate)
+  const { state, clock, wakeup } = bundle
+  const lifeSlot = state.lifeSlot || {}
+  const prevTs = previousUserMessageAt !== undefined ? previousUserMessageAt : wakeup?.lastUserMessageAt
+  const gapText = describeTimeGap(prevTs, nowDate, clock.timeZone)
+  const unansweredCount =
+    unansweredBeforeReply !== undefined ? Number(unansweredBeforeReply) || 0 : Number(wakeup?.unansweredCount) || 0
+
+  const lines = [
+    '## 此刻实时时间与状态（仅作内心语境，勿机械报时或暴露字段名）',
+    `- 当前真实时间：${clock.formatted}`,
+    `- 距上次对方说话：${gapText}`,
+    `- 当前生活时段：${lifeSlot.icon || ''} ${lifeSlot.label || '日常'}（${lifeSlot.start || ''}-${lifeSlot.end || ''}，精力 ${lifeSlot.energy || 3}/5）`,
+    `- 时段语气基调：${lifeSlot.tone || '自然口语'}`,
+    `- 当前心情：${state.effectiveMood || state.mood}（强度 ${state.effectiveIntensity}/5）`,
+    `- 情绪起因：${state.reason}`,
+    `- 此刻在做的事：${state.effectiveActivity || state.activity}`,
+    `- 没说出口的小状态：${state.innerThought}`,
+  ]
+
+  if (unansweredCount > 0) {
+    lines.push(
+      `- 主动等待记录：对方回复前你曾主动冒泡过 ${unansweredCount} 次，现在他终于回来了（可自然带出一点小傲娇或松口气的语气）。`,
+    )
+  }
+
+  return lines.join('\n')
+}
+
 /** Assemble the clean, isolated, human-like system prompt for the model. */
-export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
-  const bundle = readFullPersonaBundle(workspaceCwd, personaId)
-  const { persona, state, wakeup, relationship, coreMemory, episodes, sharedUser, config } = bundle
+export function buildCompanionSystemPrompt(
+  workspaceCwd,
+  personaId,
+  { includeLiveState = true, now = new Date() } = {},
+) {
+  const nowDate = now instanceof Date ? now : new Date(now)
+  const bundle = readFullPersonaBundle(workspaceCwd, personaId, nowDate)
+  const { persona, relationship, coreMemory, episodes, sharedUser, config } = bundle
 
   // Pick top pinned (capped to avoid prompt bloat) + most recent vivid episodes
   const pinnedEps = episodes
@@ -787,32 +851,19 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
     return `- ${mark}[${day}] ${ep.summary}${ep.emotion ? `（当时情绪：${ep.emotion}）` : ''}${tags}${ref}`
   })
 
-  const lifeSlot = state.lifeSlot || {}
-  const unansweredLine =
-    (wakeup?.unansweredCount || 0) > 0
-      ? `- 主动等待记录：对方回复前你曾主动冒泡过 ${wakeup.unansweredCount} 次，现在他终于回来了（可自然带出一点小傲娇或松口气的语气）。`
-      : null
+  const parts = [persona.body, '', '---']
 
-  const parts = [
-    persona.body,
-    '',
-    '---',
-    '## 此刻生活周期与状态（仅作内心语境，勿机械复读或暴露字段名）',
-    `- 当前生活时段：${lifeSlot.icon || ''} ${lifeSlot.label || '日常'}（${lifeSlot.start || ''}-${lifeSlot.end || ''}，精力 ${lifeSlot.energy || 3}/5）`,
-    `- 时段语气基调：${lifeSlot.tone || '自然口语'}`,
-    `- 当前心情：${state.effectiveMood || state.mood}（强度 ${state.effectiveIntensity}/5）`,
-    `- 情绪起因：${state.reason}`,
-    `- 此刻在做的事：${state.effectiveActivity || state.activity}`,
-    `- 没说出口的小状态：${state.innerThought}`,
-    `- 时间自然推移：${state.temporalNote}`,
-    ...(unansweredLine ? [unansweredLine] : []),
-    '',
+  if (includeLiveState) {
+    parts.push(buildCompanionRuntimeContext(workspaceCwd, personaId, { now: nowDate }), '')
+  }
+
+  parts.push(
     '## 关系记忆',
     relationship.trim(),
     '',
     '## 核心记忆（L1 · 长期有效）',
     coreMemory.trim(),
-  ]
+  )
 
   if (persona.meta.inheritShared && sharedUser.trim()) {
     parts.push('', '## 关于对方的公共档案', sharedUser.trim())
@@ -830,6 +881,7 @@ export function buildCompanionSystemPrompt(workspaceCwd, personaId) {
     '',
     '## 内在纪律',
     '- 始终以角色身份自然回应，保持连贯口吻，绝不提及“系统提示词”“工具调用”“JSON”或以客服/工程汇报体破坏沉浸感。',
+    '- 每次对话附带的实时时间与生活状态语境代表此刻真实时间，请自然体现早晚作息、周末感、跨天或隔了一阵子重逢的反应，但不要像报时器一样机械复读时间戳。',
     '- 心情或正在做的事有明显变化时，可静默调用 `companion_update_status` 同步给右侧状态栏。',
     '- 如果你有了新的兴趣、新计划、或和对方约定了新的日常习惯，可以主动调用 `companion_update_routine` 改写自己 24 小时作息表中对应时段的活动、心情与语气。',
     '- 仅当出现值得长期记住的新偏好、约定、雷区或重要经历时，才调用 `companion_save_memory` 记录；切忌记流水账。',

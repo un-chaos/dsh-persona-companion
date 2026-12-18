@@ -206,9 +206,23 @@ window.__ModuleLoader__.load({
 
       if (!active || !bundle) return null
 
-      const { persona, state, routine, wakeup, relationship, coreMemory, episodes, archives, personas } = bundle
+      const { persona, state, clock, routine, wakeup, relationship, coreMemory, episodes, archives, personas } = bundle
       const lifeSlot = state.lifeSlot || {}
       const wakeupCfg = wakeup || {}
+      const liveClock = clock || {}
+
+      const TIMEZONE_OPTIONS = [
+        ['Asia/Shanghai', '北京时间 (Asia/Shanghai)'],
+        ['Asia/Tokyo', '东京时间 (Asia/Tokyo)'],
+        ['America/Los_Angeles', '美西时间 (America/Los_Angeles)'],
+        ['America/New_York', '美东时间 (America/New_York)'],
+        ['Europe/London', '伦敦时间 (Europe/London)'],
+        ['UTC', 'UTC'],
+      ]
+      const curTz = (routine && routine.timezone) || liveClock.timeZone || 'Asia/Shanghai'
+      const tzOptions = TIMEZONE_OPTIONS.some(([v]) => v === curTz)
+        ? TIMEZONE_OPTIONS
+        : [[curTz, curTz], ...TIMEZONE_OPTIONS]
 
       async function handleSwitchPersona(nextId) {
         if (!nextId) return
@@ -373,7 +387,15 @@ window.__ModuleLoader__.load({
                     ? h('span', { style: { ...styles.muted, marginLeft: '5px', fontWeight: 400 } }, `(${persona.meta.nickname})`)
                     : null,
                 ),
-                h('div', { style: { ...styles.muted, fontSize: '10.5px' } }, state.elapsedText ? `上次动态：${state.elapsedText}` : ''),
+                h(
+                  'div',
+                  { style: { ...styles.muted, fontSize: '10.5px' } },
+                  liveClock.timeHHMM
+                    ? `🕒 ${liveClock.dateKey} ${liveClock.weekdayZh} ${liveClock.timeHHMM} · ${liveClock.timeZoneLabel || curTz}`
+                    : state.elapsedText
+                      ? `上次动态：${state.elapsedText}`
+                      : '',
+                ),
               ),
             ),
             h(
@@ -492,7 +514,11 @@ window.__ModuleLoader__.load({
                       `「${state.innerThought}」`,
                     )
                   : null,
-                state.temporalNote ? h('div', { style: { ...styles.muted, marginTop: '6px', fontSize: '10.5px' } }, state.temporalNote) : null,
+                liveClock.lastUserGapText
+                  ? h('div', { style: { ...styles.muted, marginTop: '6px', fontSize: '10.5px' } }, `上次互动：${liveClock.lastUserGapText}`)
+                  : state.temporalNote
+                    ? h('div', { style: { ...styles.muted, marginTop: '6px', fontSize: '10.5px' } }, state.temporalNote)
+                    : null,
               ),
               h(
                 'div',
@@ -672,7 +698,25 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: styles.card },
-                h('strong', null, '昼夜生活周期（24h）'),
+                h(
+                  'div',
+                  { style: styles.row },
+                  h('strong', null, '昼夜生活周期（24h）'),
+                  h(
+                    'select',
+                    {
+                      value: curTz,
+                      disabled: busy,
+                      onChange: (e) => handleSave('routine', { timezone: e.target.value }, `角色时区已切换为 ${e.target.value}`),
+                      style: { ...styles.input, width: 'auto', maxWidth: '145px', padding: '2px 5px', fontSize: '10.5px' },
+                      title: '角色作息与时间感知使用的时区',
+                    },
+                    tzOptions.map(([val, label]) => h('option', { key: val, value: val }, label)),
+                  ),
+                ),
+                liveClock.formatted
+                  ? h('div', { style: { ...styles.muted, marginTop: '4px', fontSize: '10.5px' } }, `角色时钟：${liveClock.formatted}`)
+                  : null,
                 h(
                   'div',
                   { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '7px' } },

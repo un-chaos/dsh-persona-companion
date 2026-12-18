@@ -7,6 +7,7 @@ import {
   addEpisode,
   appendCoreMemory,
   appendRelationshipMilestone,
+  buildCompanionRuntimeContext,
   buildCompanionSystemPrompt,
   computeEffectiveState,
   computeEpisodeClarity,
@@ -19,6 +20,8 @@ import {
   recallMemories,
   recordUserInteraction,
   recordWakeupFired,
+  saveRoutine,
+  setSessionBinding,
   updateEpisode,
   updatePersonaState,
   updateRoutineSlot,
@@ -28,10 +31,13 @@ import { archiveAndConsolidateSession } from '../src/archiver.js'
 import {
   DEFAULT_ROUTINE,
   blendStateWithLifeCycle,
+  describeTimeGap,
   evaluateWakeupEligibility,
+  getZonedDateParts,
   isInQuietHours,
   resolveCurrentLifeSlot,
 } from '../src/lifecycle.js'
+import { apply as applyPresetRuntime } from '../src/preset-runtime.js'
 
 function makeTempWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-persona-test-'))
@@ -273,6 +279,122 @@ test('autonomous routine editing (companion_update_routine)', () => {
     assert.match(slot.activity, /分享给阿虚/)
     assert.equal(routine.slots.find((s) => s.id === 'afternoon').energy, 5)
   } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('real-time timezone awareness, overnight gap description, and cache-stable prompt split', () => {
+  const ws = makeTempWorkspace()
+  try {
+    ensureWorkspaceCompanion(ws, 'linxi')
+    saveRoutine(ws, 'linxi', { timezone: 'Asia/Shanghai' })
+
+    // 2026-12-18T08:25:00Z = 2026-12-18 16:25 (Fri, afternoon) in Asia/Shanghai,
+    // while simultaneously 00:25 (Fri, deep-night) in America/Los_Angeles.
+    const instant = new Date('2026-12-18T08:25:00Z')
+    const bjParts = getZonedDateParts(instant, 'Asia/Shanghai')
+    assert.equal(bjParts.dateKey, '2026-12-18')
+    assert.equal(bjParts.timeHHMM, '16:25')
+    assert.equal(bjParts.weekdayZh, '周五')
+    assert.equal(bjParts.dayPeriodZh, '下午')
+
+    const laParts = getZonedDateParts(instant, 'America/Los_Angeles')
+    assert.equal(laParts.timeHHMM, '00:25')
+
+    // Routine slot and quiet hours strictly obey routine.timezone
+    const bundle = readFullPersonaBundle(ws, 'linxi', instant)
+    assert.equal(bundle.state.lifeSlot.id, 'afternoon')
+    assert.equal(isInQuietHours('00:30', '08:30', instant, 'Asia/Shanghai'), false)
+    assert.equal(isInQuietHours('00:00', '08:30', instant, 'America/Los_Angeles'), true)
+
+    // Overnight gap description in Asia/Shanghai (prev: 2026-12-17 23:10 Beijing -> now: 2026-12-18 08:30 Beijing)
+    const prevNight = '2026-12-17T15:10:00Z'
+    const nextMorning = new Date('2026-12-18T00:30:00Z')
+    const overnightGap = describeTimeGap(prevNight, nextMorning, 'Asia/Shanghai')
+    assert.match(overnightGap, /隔了一夜/)
+    assert.match(overnightGap, /昨天 23:10/)
+
+    // Static system prompt with includeLiveState=false stays identical across different timestamps (KV-cache friendly)
+    const p1 = buildCompanionSystemPrompt(ws, 'linxi', { includeLiveState: false, now: instant })
+    const p2 = buildCompanionSystemPrompt(ws, 'linxi', {
+      includeLiveState: false,
+      now: new Date('2026-12-18T11:55:00Z'),
+    })
+    assert.equal(p1, p2)
+
+    // Dynamic per-turn runtime context injects exact clock + gap
+    const rt = buildCompanionRuntimeContext(ws, 'linxi', {
+      now: instant,
+      previousUserMessageAt: prevNight,
+      unansweredBeforeReply: 1,
+    })
+    assert.match(rt, /2026-12-18（周五）16:25（北京时间 · 下午）/)
+    assert.match(rt, /主动冒泡过 1 次/)
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('preset-runtime agent/pre-step records user interaction without payload.session and preserves gap for runtime context', () => {
+  const ws = makeTempWorkspace()
+  const testSessionId = `sess-time-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    ensureWorkspaceCompanion(ws, 'linxi')
+    saveRoutine(ws, 'linxi', { timezone: 'Asia/Shanghai' })
+    const oldInteraction = new Date(Date.now() - 4 * 3600 * 1000).toISOString()
+    updateWakeupConfig(ws, 'linxi', { enabled: true })
+    recordUserInteraction(ws, 'linxi', new Date(oldInteraction))
+    recordWakeupFired(ws, 'linxi', { countAsUnanswered: true, timeZone: 'Asia/Shanghai' })
+    assert.equal(readWakeupConfig(ws, 'linxi').unansweredCount, 1)
+
+    let sectionDef = null
+    let contextDef = null
+    let preStepHandler = null
+    const mockCtx = {
+      systemPrompt: {
+        getSectionOrder: () => 0,
+        section: (def) => { sectionDef = def },
+        context: (def) => { contextDef = def },
+        suppressRuntimeContext: () => {},
+      },
+      tools: { register: () => {} },
+      commands: { register: () => {} },
+      on: (event, fn) => {
+        if (event === 'agent/pre-step') preStepHandler = fn
+      },
+    }
+
+    applyPresetRuntime(mockCtx)
+    assert.ok(sectionDef)
+    assert.ok(contextDef)
+    assert.equal(contextDef.required, true)
+    assert.ok(preStepHandler)
+
+    // 1. DSH runs systemPrompt.assemble with { session }
+    const fakeSession = { id: testSessionId, cwd: ws, events: () => [] }
+    sectionDef.text({ session: fakeSession })
+
+    // 2. DSH dispatches agent/pre-step with { messages, turn, step } (NO session property!)
+    preStepHandler(
+      {
+        turn: 1,
+        step: 1,
+        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '我回来啦' }] }],
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+
+    // 3. wakeup.json is updated immediately (unansweredCount reset to 0, lastUserMessageAt updated)
+    const afterWakeup = readWakeupConfig(ws, 'linxi')
+    assert.equal(afterWakeup.unansweredCount, 0)
+    assert.ok(Date.parse(afterWakeup.lastUserMessageAt) > Date.parse(oldInteraction))
+
+    // 4. DSH step() calls refreshContext -> contextDef.text() STILL sees the true ~4h gap & 1 unanswered wakeup!
+    const rtText = contextDef.text({ session: fakeSession })
+    assert.match(rtText, /约 4 小时/)
+    assert.match(rtText, /主动冒泡过 1 次/)
+  } finally {
+    setSessionBinding(testSessionId, null)
     fs.rmSync(ws, { recursive: true, force: true })
   }
 })
